@@ -191,7 +191,7 @@ error-chain method cannot be ported wrongly, a ledger path check can.
 
 Current reading: `cmd` 100%, `cli` 92.1%, `contract` 89.3%, `evidence` 87.1%,
 `ledger` 77.1%, `node` 83.8%, `nodepacket` 83.5%, with two exempt functions: the
-`evidence.VerifyPacket` wrapper, which only the unit tests and benchmarks call
+`evidence.VerifyPacket` wrapper, which the Blood collector, unit tests and benchmarks call
 because no corpus case can invoke a Go API, and `ValidationError.Unwrap`, which is
 reached only if something wraps that error and nothing does. `ledger` is still the
 low package - the ledger shape cases lifted it from 71.1% and covered

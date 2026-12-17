@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/assets/banner.png" alt="ownscout — Know whether the evidence still holds before you trust the work." width="100%"></p>
 
-<p align="center"><a href="#install">Install</a> · <a href="#usage">Usage</a> · <a href="#how-it-works">How it works</a> · <a href="#development">Development</a></p>
+<p align="center"><a href="#install">Install</a> · <a href="#ask-about-a-go-checkout">Go context</a> · <a href="#collect-with-blood">Collect with Blood</a> · <a href="#usage">Usage</a> · <a href="#development">Development</a></p>
 
 <p align="center">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-00ffb2?labelColor=000000"></a>
@@ -15,7 +15,12 @@ deterministic CLI that answers one question — *is this evidence still current 
 this working tree, right now?* It validates the packet against a strict
 contract, re-hashes the cited content, checks a dependency graph of work items,
 and writes an append-only audit ledger. It never trusts the producer's own
-claims.
+claims about whether a cited span has been verified.
+
+For example, an agent finds a function and hands the file and line number to
+another agent. Someone adds a header before the second agent starts. OwnScout
+can show where the function moved and reject the old citation. A passing
+check means the cited lines still match, not that the function is correct.
 
 <p align="center">
   <img src="docs/assets/hero.gif" alt="ownscout validating a packet, failing evidence that moved to lines 4-5, and verifying the ledger chain" width="100%">
@@ -33,12 +38,14 @@ this binary without a demonstrated protocol need.
 
 ## Install
 
-OwnScout is a single static binary with no runtime dependencies.
+Build with Go 1.26 or later and Make. The `ownscout` verifier is a standalone
+binary with no runtime dependencies. The build also produces an optional
+`ownscout-blood` search companion.
 
 ```bash
-git clone https://github.com/void-shell/ownscout
+git clone https://github.com/sxnzs/ownscout
 cd ownscout
-make build            # -> bin/ownscout
+make build
 bin/ownscout doctor
 ```
 
@@ -47,6 +54,74 @@ For a release build, inject the version:
 ```bash
 go build -ldflags "-X ownscout/internal/cli.version=v0.1.0" -o bin/ownscout ./cmd/ownscout
 ```
+
+## Ask about a Go checkout
+
+Install [bfd](https://blood-lang.org/bfd) and [bgrep](https://blood-lang.org/bgrep)
+on `PATH`. Try a question that doesn't name a function:
+
+```bash
+bin/ownscout-blood context --repo . \
+  --query 'What stops someone writing the audit trail inside the checkout?' \
+  --limit 3 --budget-bytes 4096
+```
+
+The companion ranks Go declarations and returns **verified code excerpts**,
+matching terms, possible call relationships, omitted counts and references.
+For this question look for `rejectLedgerInsideRepo`. The verifier checks the
+lines against disk; it cannot tell whether the ranking answers your question.
+
+To save a result, expand just one declaration and recheck the original evidence:
+
+```bash
+work=$(mktemp -d)
+bin/ownscout-blood context --repo . --query 'CanonicalPacketBinding' \
+  --json --with-packet --budget-bytes 8192 > "$work/context.json"
+ref=$(bjq -r '.results[0].ref' "$work/context.json")
+bin/ownscout-blood expand --repo . --ref "$ref"
+bjq -c '.packet' "$work/context.json" > "$work/packet.json"
+bin/ownscout evidence verify --repo . --packet "$work/packet.json" --relocate
+```
+
+`expand` checks the **whole file** before showing the full declaration. It
+refuses an old reference even if an edit only touched code outside the
+preview. The exported packet checks just the **displayed spans**. Keep the
+context JSON private: it contains source text. The packet does not.
+
+Use `--tests` to include `_test.go` files and `--cache` to reuse parsing
+for unchanged files. [Scope, limits and history replay](docs/CONTEXT.md).
+
+## Collect with Blood
+
+For an exact single-line literal across languages, use the original packet
+collector. From this checkout, capture a search as a packet and verify it:
+
+```bash
+packet=$(mktemp)
+bin/ownscout-blood --repo . --ext go --query 'func VerifyPacket(' > "$packet" &&
+  bin/ownscout contract validate --packet "$packet" &&
+  bin/ownscout evidence verify --repo . --packet "$packet" --relocate
+```
+
+Keep the packet outside the tree. To see the citations, run
+`bjq -r '.evidence[] | "\(.path):\(.line_start)"' "$packet"`. Hand the packet to
+another agent and have it rerun the last two checks against its checkout
+**without repeating the search**. Recollecting would replace the evidence
+you wanted to check.
+
+- `--repo` must be a Git working-tree root with a commit. `bfd` lists regular
+  files up to 1 MiB, skipping hidden, ignored and symlinked paths. Omit
+  `--ext` to search across extensions. `bgrep` matches a single-line,
+  case-sensitive literal and produces one citation per matching text line.
+- The collector hashes each observed line, rechecks it with OwnScout and
+  checks that HEAD stayed stable before emitting a packet on stdout. Paths
+  are relative. Source text and the query are not stored. The working tree
+  may contain uncommitted changes; the verifier checks the cited content,
+  not the Git history or the completeness of a search.
+- Exit `0` produces one packet. Exit `1` means no matches. Exit `2` means a
+  tool, input, budget or verification failure. No partial packet is emitted.
+  `--limit` defaults to 64 matching lines (maximum 512); normalized line
+  bytes and the encoded packet each have a 1 MiB cap.
 
 ## Usage
 
@@ -185,8 +260,9 @@ semantics are in
 - **The only write** is the explicit `--ledger` file, which must live *outside*
   the repository, is append-only, hash-chained with SHA-256, and contains no
   timestamps, so its bytes are reproducible.
-- **No dependencies.** Go standard library only; the ports have empty dependency
-  manifests.
+- **No verifier dependencies.** The optional collector invokes Git and Blood.
+  Verification itself uses the Go standard library; the ports have empty
+  dependency manifests.
 
 <p align="center">
   <img src="docs/assets/trust-boundary.svg" alt="Trust boundary: the repository is read and re-hashed, the process then exits, and the single append-only ledger write lands outside the repository" width="100%">
@@ -199,7 +275,16 @@ test suite, and the corpus and documentation freshness checks.
 
 ```bash
 make gate                       # the definition of done
+make context-eval               # replay Git titles against their parent checkouts
 ```
+
+`make blood-report` uses [bdu](https://blood-lang.org/bdu) and
+[bjq](https://blood-lang.org/bjq) to show the checkout's size, largest files
+and corpus counts. `make coverage` prefers [bawk](https://blood-lang.org/bawk)
+in safe mode and falls back to POSIX awk. Run `make blood-check` to require
+all five tools, exercise the collector against a temporary Git repository,
+run the report and check coverage with Blood. The ordinary Go suite skips
+the live collection test when `bfd` or `bgrep` is unavailable.
 
 ### Language ports
 
@@ -278,6 +363,7 @@ python3 spec/parity/fuzz.py --candidate ports/zig/zig-out/bin/ownscout --iterati
 
 ```
 cmd/ownscout/        CLI entry point
+tools/ownscout-blood/  optional ranked Go context and literal search companion
 internal/
   cli/               command surface, rendering, exit codes
   contract/          packet-v1 validation and violation ordering

@@ -1,10 +1,26 @@
 GO ?= go
 REF ?= spec/parity/reference-ownscout
+AWK ?= $(shell if command -v bawk >/dev/null 2>&1; then echo 'bawk -safe'; else echo awk; fi)
 
-.PHONY: build gate test harness-test corpus corpus-check docs-check mutants mutants-check reference fuzz fuzz-sweep coverage verify-ports ports ports-test
+.PHONY: build blood-check blood-report context-eval gate test harness-test corpus corpus-check docs-check mutants mutants-check reference fuzz fuzz-sweep coverage verify-ports ports ports-test
 
 build:
 	$(GO) build -o bin/ownscout ./cmd/ownscout
+	$(GO) build -o bin/ownscout-blood ./tools/ownscout-blood
+
+context-eval: build
+	python3 tools/eval-context.py
+
+blood-check: build
+	@for tool in bfd bgrep bjq bdu bawk; do "$$tool" --version || exit 1; done
+	$(GO) test -count=1 ./tools/ownscout-blood
+	$(MAKE) blood-report
+	$(MAKE) coverage AWK='bawk -safe'
+
+blood-report:
+	@bdu --json -a --top 3 -E .git -E bin -E target -E .zig-cache -E zig-out . | \
+		bjq -ce 'if .error_count != 0 then error("incomplete bdu scan") else {files: .file_count, bytes: .apparent_bytes, largest_files: [.top_files[] | {path, bytes}]} end'
+	@bjq -cs '{base: (.[0].cases | length), edge: (.[1].cases | length)}' spec/parity/corpus.json spec/parity/corpus-edge.json
 
 test:
 	@unformatted=$$(gofmt -l .); if [ -n "$$unformatted" ]; then echo "gofmt needed:"; echo "$$unformatted"; exit 1; fi
@@ -76,7 +92,7 @@ COVREF ?= /tmp/ownscout-cover
 # <file:func> entries that the corpus cannot reach, each justified:
 #   VerifyPacket      a Go-level wrapper around VerifyPacketWithOptions. The CLI
 #                     (the only thing the corpora drive) never calls it; the
-#                     unit tests and benchmarks do. No case can call a Go API.
+#                     Blood collector, unit tests and benchmarks do.
 #   *ValidationError.Unwrap
 #                     reached only when a ValidationError is wrapped inside
 #                     another error. Nothing wraps it, so errors.As matches the
@@ -91,19 +107,9 @@ coverage:
 	GOCOVERDIR=$(COVDIR) python3 spec/parity/harness.py --bin $(COVREF) >/dev/null
 	GOCOVERDIR=$(COVDIR) python3 spec/parity/harness.py --corpus spec/parity/corpus-edge.json --bin $(COVREF) >/dev/null
 	$(GO) tool covdata percent -i=$(COVDIR)
-	@$(GO) tool covdata func -i=$(COVDIR) | awk '$$1 ~ /^ownscout/ && $$NF == "0.0%" { print $$1 $$2 }' > $(COVDIR)/dead.txt
+	@$(GO) tool covdata func -i=$(COVDIR) > $(COVDIR)/functions.txt
 	@printf '%s\n' $(COVER_EXEMPT) > $(COVDIR)/exempt.txt
-	@awk 'NR == FNR { ok[$$0] = 1; next } { k = $$0; sub(/:[0-9]+:/, ":", k); print > ((k in ok) ? "$(COVDIR)/justified.txt" : "$(COVDIR)/unexplained.txt") }' $(COVDIR)/exempt.txt $(COVDIR)/dead.txt
-	@touch $(COVDIR)/justified.txt $(COVDIR)/unexplained.txt
-	@echo "--- never executed, exempt and justified ---"
-	@sed 's/^/  /' $(COVDIR)/justified.txt
-	@echo "--- never executed, UNEXPLAINED ---"
-	@if [ -s $(COVDIR)/unexplained.txt ]; then \
-		sed 's/^/  /' $(COVDIR)/unexplained.txt; \
-		echo "coverage: unexplained never-executed function: add a corpus case, delete the code, or add it to COVER_EXEMPT with a reason"; \
-		exit 1; \
-	fi
-	@echo "coverage: every never-executed function is accounted for"
+	@$(AWK) "$$(cat tools/coverage.awk)" $(COVDIR)/exempt.txt $(COVDIR)/functions.txt
 
 # Fails when a document restates a corpus count the corpus no longer has. The
 # counts live in two badges, several prose sentences, a status table, the port
