@@ -1,25 +1,23 @@
-package main
+package contextengine
 
 import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
-	"io"
 	"os"
 	"strings"
-	"unicode/utf8"
 
 	"ownscout/internal/contract"
 	"ownscout/internal/evidence"
 )
 
-type contextOptions struct {
-	repo, query, ref           string
-	limit, budget              int
-	tests, cache, json, packet bool
+// QueryOptions configures a verified context query or expansion.
+type QueryOptions struct {
+	Repo, Query, Ref           string
+	Limit, Budget              int
+	Tests, Cache, JSON, Packet bool
 }
 
 type excerpt struct {
@@ -42,58 +40,13 @@ type response struct {
 }
 
 var (
-	errNoContext = errors.New("no matching Go declarations; try another term or --tests")
-	errStale     = errors.New("reference changed or unavailable; rerun context")
-	errBudget    = errors.New("response does not fit; increase --budget-bytes")
+	// ErrNoContext means the query matched no Go declarations.
+	ErrNoContext = errors.New("no matching Go declarations; try another term or --tests")
+	// ErrStale means a reference no longer matches the file on disk.
+	ErrStale = errors.New("reference changed or unavailable; rerun context")
+	// ErrBudget means the response cannot fit in the requested budget.
+	ErrBudget = errors.New("response does not fit; increase --budget-bytes")
 )
-
-func contextCommand(mode string, args []string, out, diagnostics io.Writer) int {
-	var opts contextOptions
-	flags := flag.NewFlagSet("ownscout-blood "+mode, flag.ContinueOnError)
-	flags.SetOutput(diagnostics)
-	flags.StringVar(&opts.repo, "repo", "", "Git working-tree root (required)")
-	flags.BoolVar(&opts.json, "json", false, "emit one JSON object")
-	flags.BoolVar(&opts.packet, "with-packet", false, "include reusable packet-v1 evidence (requires --json)")
-	if mode == "context" {
-		flags.StringVar(&opts.query, "query", "", "question or symbol (required)")
-		flags.IntVar(&opts.limit, "limit", 6, "maximum declarations (1-32)")
-		flags.BoolVar(&opts.tests, "tests", false, "include Go test files")
-		flags.BoolVar(&opts.cache, "cache", false, "reuse parsed Go metadata in the user cache")
-	} else {
-		flags.StringVar(&opts.ref, "ref", "", "full reference from context (required)")
-		opts.tests, opts.limit = true, 1
-	}
-	budget := 4096
-	if mode == "expand" {
-		budget = 65536
-	}
-	flags.IntVar(&opts.budget, "budget-bytes", budget, "maximum serialized output bytes (1-1048576)")
-	if err := flags.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return 0
-		}
-		return 2
-	}
-	if flags.NArg() != 0 || opts.repo == "" || opts.packet && !opts.json ||
-		opts.limit < 1 || opts.limit > 32 || opts.budget < 1 || opts.budget > 1<<20 ||
-		mode == "context" && (strings.TrimSpace(opts.query) == "" || !utf8.ValidString(opts.query) || len(opts.query) > 4096) ||
-		mode == "expand" && strings.LastIndexByte(opts.ref, '#') <= 0 {
-		flags.Usage()
-		return 2
-	}
-	data, err := runContext(opts)
-	if err == nil {
-		_, err = out.Write(data)
-	}
-	if err != nil {
-		fmt.Fprintln(diagnostics, "ownscout-blood:", err)
-		if errors.Is(err, errNoContext) || errors.Is(err, errStale) {
-			return 1
-		}
-		return 2
-	}
-	return 0
-}
 
 func (r response) render(machine bool) ([]byte, error) {
 	if machine {
@@ -117,8 +70,13 @@ func (r response) render(machine bool) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-func runContext(opts contextOptions) ([]byte, error) {
-	repo, err := evidence.ResolveRoot(opts.repo)
+// Run ranks Go declarations for a query or expands one reference, returning
+// only verified excerpts within the configured budget.
+func Run(opts QueryOptions) ([]byte, error) {
+	if opts.Ref != "" && strings.LastIndexByte(opts.Ref, '#') <= 0 {
+		return nil, ErrStale
+	}
+	repo, err := evidence.ResolveRoot(opts.Repo)
 	if err != nil {
 		return nil, err
 	}
@@ -132,35 +90,35 @@ func runContext(opts contextOptions) ([]byte, error) {
 	}
 	defer root.Close()
 	var only string
-	if opts.ref != "" {
-		only = opts.ref[:strings.LastIndexByte(opts.ref, '#')]
+	if opts.Ref != "" {
+		only = opts.Ref[:strings.LastIndexByte(opts.Ref, '#')]
 	}
-	docs, stats, err := buildIndex(root, opts.cache, opts.tests, only)
+	docs, stats, err := buildIndex(root, opts.Cache, opts.Tests, only)
 	if err != nil {
 		return nil, err
 	}
 	if only == "" {
-		hits, err := fileHits(repo, opts.query, docs)
+		hits, err := fileHits(repo, opts.Query, docs)
 		if err != nil {
 			return nil, err
 		}
-		docs = rank(docs, opts.query, hits)
+		docs = rank(docs, opts.Query, hits)
 		if len(docs) == 0 {
 			if len(stats.Skipped) != 0 {
 				return nil, fmt.Errorf("no matches in parsed files; %d files failed to parse", len(stats.Skipped))
 			}
-			return nil, errNoContext
+			return nil, ErrNoContext
 		}
 	} else {
 		var found *document
 		for _, d := range docs {
-			if d.ref() == opts.ref {
+			if d.ref() == opts.Ref {
 				found = d
 				break
 			}
 		}
 		if found == nil {
-			return nil, errStale
+			return nil, ErrStale
 		}
 		docs = []*document{found}
 	}
@@ -178,7 +136,7 @@ func (d *document) lines(root *os.Root) ([]string, error) {
 		return nil, err
 	}
 	if fmt.Sprintf("%x", sha256.Sum256(src)) != d.hash {
-		return nil, errStale
+		return nil, ErrStale
 	}
 	lines := strings.Split(strings.ReplaceAll(string(src), "\r\n", "\n"), "\n")
 	if d.First < 1 || d.Last < d.First || d.Last > len(lines) {
@@ -213,13 +171,13 @@ func (d *document) excerpt(lines []string, focus, width int) excerpt {
 	}
 }
 
-func pack(root *os.Root, commit string, stats inventory, docs []*document, opts contextOptions) ([]byte, error) {
+func pack(root *os.Root, commit string, stats inventory, docs []*document, opts QueryOptions) ([]byte, error) {
 	r := response{Head: commit, Index: stats, Omitted: len(docs)}
-	p := newPacket(commit, "bfd+go/ast", opts.limit)
-	if opts.ref == "" {
+	p := newPacket(commit, "bfd+go/ast", opts.Limit)
+	if opts.Ref == "" {
 		p.Provenance.Tool = "bfd+bgrep+go/ast"
 	}
-	if opts.packet {
+	if opts.Packet {
 		// Reserve the exact digest width while measuring the final JSON.
 		p.PacketHash = strings.Repeat("0", 64)
 		r.Packet = &p
@@ -231,7 +189,7 @@ next:
 			return nil, err
 		}
 		width, focus := len(lines), 0
-		if opts.ref == "" {
+		if opts.Ref == "" {
 			width = min(width, 12)
 			focus = d.focus(lines)
 		}
@@ -248,34 +206,34 @@ next:
 				Source: "go/ast", ContentHash: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(e.Text))),
 				VerifierStatus: "verified",
 			})
-			if opts.packet {
+			if opts.Packet {
 				trial.Packet = &packet
 			}
-			data, err := trial.render(opts.json)
+			data, err := trial.render(opts.JSON)
 			if err != nil {
 				return nil, err
 			}
-			if len(data) <= opts.budget {
+			if len(data) <= opts.Budget {
 				r, p = trial, packet
-				if len(r.Results) == opts.limit {
+				if len(r.Results) == opts.Limit {
 					break next
 				}
 				continue next
 			}
-			if opts.ref != "" {
+			if opts.Ref != "" {
 				break
 			}
 		}
 		break // Only emit a prefix of the ranked list.
 	}
 	if len(r.Results) == 0 {
-		return nil, errBudget
+		return nil, ErrBudget
 	}
 	if _, err := verify(root.Name(), &p); err != nil {
 		return nil, err
 	}
-	if opts.packet {
+	if opts.Packet {
 		r.Packet = &p
 	}
-	return r.render(opts.json)
+	return r.render(opts.JSON)
 }

@@ -5,22 +5,24 @@
 <p align="center">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-00ffb2?labelColor=000000"></a>
   <a href="#verification"><img alt="Parity 35/35 + 249/249" src="https://img.shields.io/badge/parity-35%2F35%20%2B%20249%2F249-00ffb2?labelColor=000000"></a>
-  <a href="#verification"><img alt="305 tests passing" src="https://img.shields.io/badge/tests-305%20passing-00ffb2?labelColor=000000"></a>
+  <a href="#verification"><img alt="305 tests passing" src="https://img.shields.io/badge/tests-311%20passing-00ffb2?labelColor=000000"></a>
 </p>
 
-An autonomous agent says it is done and hands you a packet: files touched, line
-ranges, expected content hashes. But files change and branches move, so a hash
-that was correct five minutes ago is now a lie. **OwnScout** is a small,
-deterministic CLI that answers one question — *is this evidence still current in
-this working tree, right now?* It validates the packet against a strict
-contract, re-hashes the cited content, checks a dependency graph of work items,
-and writes an append-only audit ledger. It never trusts the producer's own
-claims about whether a cited span has been verified.
+**OwnScout** is a local-first, deterministic verified context engine. Ask a
+question or name a symbol in a Go checkout and it returns a small, budgeted
+slice of ranked declarations — with verified code excerpts, possible call
+relationships, omitted counts and expand references — instead of a search dump.
+No model, daemon or network is involved.
+
+The trust layer is built in. Every cited span is re-hashed against the working
+tree, and an optional packet-v1 document can be validated, relocated and
+recorded in a local ledger by another agent or reviewer without repeating the
+search. A pass means the cited lines still match at the cited location; it does
+not prove the code is correct or the ranking answers your question.
 
 For example, an agent finds a function and hands the file and line number to
 another agent. Someone adds a header before the second agent starts. OwnScout
-can show where the function moved and reject the old citation. A passing
-check means the cited lines still match, not that the function is correct.
+can show where the function moved and reject the old citation.
 
 <p align="center">
   <img src="docs/assets/hero.gif" alt="ownscout validating a packet, failing evidence that moved to lines 4-5, and verifying the ledger chain" width="100%">
@@ -29,18 +31,19 @@ check means the cited lines still match, not that the function is correct.
 ## Portfolio role
 
 OwnScout is the flagship of the **Verifiable Agents** initiative. It owns the
-small deterministic verification contract. `droid-tune` supplies empirical
-agent-performance evidence, `codeatlas` explores local cited context, and
-`harness-research` preserves broader experiments. The Go/Zig work in
-`contrib/prime-agent` is the initiative's upstream-port lane. Those repositories
-remain separate evidence and research surfaces rather than being folded into
-this binary without a demonstrated protocol need.
+verified local context slice and the deterministic verification contract.
+`droid-tune` supplies empirical agent-performance evidence, `codeatlas`
+explores local cited context, and `harness-research` preserves broader
+experiments. The Go/Zig work in `contrib/prime-agent` is the initiative's
+upstream-port lane. Those repositories remain separate evidence and research
+surfaces rather than being folded into this binary without a demonstrated
+protocol need.
 
 ## Install
 
-Build with Go 1.26 or later and Make. The `ownscout` verifier is a standalone
-binary with no runtime dependencies. The build also produces an optional
-`ownscout-blood` search companion.
+Build with Go 1.26 or later and Make. `ownscout` is a single binary. Context
+ranking and literal collection invoke Git, Blood's `bfd` and `bgrep` on
+`PATH`; the verification commands alone use only the Go standard library.
 
 ```bash
 git clone https://github.com/sxnzs/ownscout
@@ -61,30 +64,31 @@ Install [bfd](https://blood-lang.org/bfd) and [bgrep](https://blood-lang.org/bgr
 on `PATH`. Try a question that doesn't name a function:
 
 ```bash
-bin/ownscout-blood context --repo . \
+bin/ownscout context --repo . \
   --query 'What stops someone writing the audit trail inside the checkout?' \
   --limit 3 --budget-bytes 4096
 ```
 
-The companion ranks Go declarations and returns **verified code excerpts**,
-matching terms, possible call relationships, omitted counts and references.
-For this question look for `rejectLedgerInsideRepo`. The verifier checks the
-lines against disk; it cannot tell whether the ranking answers your question.
+`ownscout context` ranks Go declarations and returns **verified code
+excerpts**, matching terms, possible call relationships, omitted counts and
+references. For this question look for `rejectLedgerInsideRepo`. The verifier
+checks the lines against disk; it cannot tell whether the ranking answers your
+question.
 
 To save a result, expand just one declaration and recheck the original evidence:
 
 ```bash
 work=$(mktemp -d)
-bin/ownscout-blood context --repo . --query 'CanonicalPacketBinding' \
+bin/ownscout context --repo . --query 'CanonicalPacketBinding' \
   --json --with-packet --budget-bytes 8192 > "$work/context.json"
 ref=$(bjq -r '.results[0].ref' "$work/context.json")
-bin/ownscout-blood expand --repo . --ref "$ref"
+bin/ownscout context expand --repo . --ref "$ref"
 bjq -c '.packet' "$work/context.json" > "$work/packet.json"
 bin/ownscout evidence verify --repo . --packet "$work/packet.json" --relocate
 ```
 
-`expand` checks the **whole file** before showing the full declaration. It
-refuses an old reference even if an edit only touched code outside the
+`context expand` checks the **whole file** before showing the full declaration.
+It refuses an old reference even if an edit only touched code outside the
 preview. The exported packet checks just the **displayed spans**. Keep the
 context JSON private: it contains source text. The packet does not.
 
@@ -93,12 +97,12 @@ for unchanged files. [Scope, limits and history replay](docs/CONTEXT.md).
 
 ## Collect with Blood
 
-For an exact single-line literal across languages, use the original packet
-collector. From this checkout, capture a search as a packet and verify it:
+For an exact single-line literal across languages, capture the search as a
+verified packet. From this checkout:
 
 ```bash
 packet=$(mktemp)
-bin/ownscout-blood --repo . --ext go --query 'func VerifyPacket(' > "$packet" &&
+bin/ownscout collect --repo . --ext go --query 'func VerifyPacket(' > "$packet" &&
   bin/ownscout contract validate --packet "$packet" &&
   bin/ownscout evidence verify --repo . --packet "$packet" --relocate
 ```
@@ -127,6 +131,9 @@ you wanted to check.
 
 | Command | Question it answers |
 |---|---|
+| `ownscout context --repo R --query Q` | What verified Go declarations answer this question or match this symbol? |
+| `ownscout context expand --repo R --ref REF` | Show the full declaration for one context reference, if the whole file is unchanged. |
+| `ownscout collect --repo R --query LITERAL` | Turn an exact single-line literal search into a verified packet-v1 document. |
 | `ownscout doctor` | Is this installation healthy and what version is it? |
 | `ownscout contract validate --packet p.json` | Is this packet well-formed and internally consistent? |
 | `ownscout evidence verify --repo R --packet p.json` | Is the cited content still byte-identical in `R`? |
@@ -135,8 +142,10 @@ you wanted to check.
 | `ownscout ledger verify --ledger L` | Is the ledger's hash chain intact, read-only? |
 | `ownscout ledger rotate --ledger L` | Archive a validated ledger at its rotation point, named by its chain tip. |
 
-Every command decodes packets through one shared strict decoder — no lenient
-front door and strict back door: unknown fields are rejected, duplicate keys are
+Context and collection emit their own schemas documented in
+[docs/CONTEXT.md](docs/CONTEXT.md); on failure they use the standard result
+shape below. Every verifier command decodes packets through one shared strict
+decoder — no lenient front door and strict back door: unknown fields are rejected, duplicate keys are
 rejected, field names are exact case, trailing JSON is rejected, and there is a
 1 MiB input limit. There is no compatibility normalisation and no silent hash
 repair. **Fix the packet, do not ask the tool to reinterpret it.**
@@ -199,8 +208,9 @@ in [docs/EXPERIENCE.md](docs/EXPERIENCE.md#when-the-evidence-moved).
 
 ### Result shape
 
-Every result has the same five fields, in this order. This is the `--json` line
-for a packet whose budget counters contradict its evidence, pretty-printed:
+Every verifier result has the same five fields, in this order. This is the
+`--json` line for a packet whose budget counters contradict its evidence,
+pretty-printed:
 
 ```json
 {
@@ -260,7 +270,7 @@ semantics are in
 - **The only write** is the explicit `--ledger` file, which must live *outside*
   the repository, is append-only, hash-chained with SHA-256, and contains no
   timestamps, so its bytes are reproducible.
-- **No verifier dependencies.** The optional collector invokes Git and Blood.
+- **No verifier dependencies.** Context and collection invoke Git and Blood.
   Verification itself uses the Go standard library; the ports have empty
   dependency manifests.
 
@@ -282,16 +292,18 @@ make context-eval               # replay Git titles against their parent checkou
 [bjq](https://blood-lang.org/bjq) to show the checkout's size, largest files
 and corpus counts. `make coverage` prefers [bawk](https://blood-lang.org/bawk)
 in safe mode and falls back to POSIX awk. Run `make blood-check` to require
-all five tools, exercise the collector against a temporary Git repository,
-run the report and check coverage with Blood. The ordinary Go suite skips
-the live collection test when `bfd` or `bgrep` is unavailable.
+all five tools, exercise the context engine and collector against a temporary
+Git repository, run the report and check coverage with Blood. The ordinary Go
+suite skips the live context and collection tests when `bfd` or `bgrep` is
+unavailable.
 
 ### Language ports
 
-This repository is also a study in **trace equivalence across languages**. The
-Go implementation in `internal/` is the specification; three independent,
-standard-library-only reimplementations reproduce its stdout, exit codes and
-ledger bytes exactly.
+The verifier command surface is also a study in **trace equivalence across
+languages**. The Go implementation in `internal/` is the specification; three
+independent, standard-library-only reimplementations reproduce its stdout, exit
+codes and ledger bytes exactly. The verified context engine and collector are
+Go-only and require Blood tools, so they are not port targets.
 
 <p align="center">
   <img src="docs/assets/architecture.svg" alt="Go reference records the trace corpus; TypeScript, Rust and Zig replay it" width="100%">
@@ -363,9 +375,9 @@ python3 spec/parity/fuzz.py --candidate ports/zig/zig-out/bin/ownscout --iterati
 
 ```
 cmd/ownscout/        CLI entry point
-tools/ownscout-blood/  optional ranked Go context and literal search companion
 internal/
   cli/               command surface, rendering, exit codes
+  contextengine/     verified Go context ranking, expansion and literal collection
   contract/          packet-v1 validation and violation ordering
   evidence/          path-safe re-hashing of cited content, anchor re-resolution
   node/              node-envelope graph validation and evaluation

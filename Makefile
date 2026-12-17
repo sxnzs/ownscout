@@ -6,14 +6,13 @@ AWK ?= $(shell if command -v bawk >/dev/null 2>&1; then echo 'bawk -safe'; else 
 
 build:
 	$(GO) build -o bin/ownscout ./cmd/ownscout
-	$(GO) build -o bin/ownscout-blood ./tools/ownscout-blood
 
 context-eval: build
 	python3 tools/eval-context.py
 
 blood-check: build
 	@for tool in bfd bgrep bjq bdu bawk; do "$$tool" --version || exit 1; done
-	$(GO) test -count=1 ./tools/ownscout-blood
+	$(GO) test -count=1 ./internal/contextengine ./internal/cli
 	$(MAKE) blood-report
 	$(MAKE) coverage AWK='bawk -safe'
 
@@ -98,8 +97,15 @@ COVREF ?= /tmp/ownscout-cover
 #                     another error. Nothing wraps it, so errors.As matches the
 #                     concrete type directly. It stays so a future wrapper keeps
 #                     working, and internal/ledger tests it.
+#   contextengine/*, cli/context.go:*
+#                     the Go-only verified context engine and its CLI adapter.
+#                     The parity corpus and ports cover the verifier surface;
+#                     the context engine is exercised by go test and `make
+#                     context-eval`, and invokes Blood tools the ports do not.
 COVER_EXEMPT ?= ownscout/internal/evidence/evidence.go:VerifyPacket \
-                ownscout/internal/ledger/ledger.go:*ValidationError.Unwrap
+                ownscout/internal/ledger/ledger.go:*ValidationError.Unwrap \
+                ownscout/internal/contextengine/* \
+                ownscout/internal/cli/context.go:*
 
 coverage:
 	rm -rf $(COVDIR) && mkdir -p $(COVDIR)

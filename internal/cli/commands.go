@@ -16,6 +16,10 @@ type group struct {
 	summary string // help body shown for the group
 	leaves  []*leaf
 
+	// defaultLeaf runs when no named leaf matches, so a command can accept
+	// flags directly while still offering subcommands (context/expand).
+	defaultLeaf *leaf
+
 	// direct and usage are set only for a group with no subcommands.
 	direct func(out io.Writer) int
 	usage  string
@@ -35,6 +39,10 @@ type leaf struct {
 	missing string
 
 	handler func(flags map[string]string) (resultData, int)
+
+	// write, when set, bypasses the standard result envelope and emits the
+	// command's own bytes (the context response and packet collector).
+	write func(flags map[string]string, jsonOutput bool, out io.Writer) int
 }
 
 var commands = []*group{
@@ -49,6 +57,42 @@ var commands = []*group{
 		usage:   "ownscout version",
 		summary: "Prints the OwnScout version.",
 		direct:  printVersion,
+	},
+	{
+		name:    "context",
+		summary: "Builds verified, budgeted Go context slices from a working tree.\n\nNext action: provide --repo and a question or symbol with --query.",
+		defaultLeaf: &leaf{
+			usage:    "ownscout context --repo <dir> --query <question> [--limit N] [--budget-bytes N] [--tests] [--cache] [--with-packet] [--json]",
+			body:     "Ranks Go declarations by a question or identifier and returns verified excerpts with expand references. Requires Git, bfd and bgrep on PATH.",
+			valued:   []string{"--repo", "--query", "--limit", "--budget-bytes"},
+			switches: []string{"--tests", "--cache", "--with-packet"},
+			required: []string{"--repo", "--query"},
+			missing:  "both --repo <dir> and --query <question> are required",
+			write:    contextQuery,
+		},
+		leaves: []*leaf{{
+			name:     "expand",
+			usage:    "ownscout context expand --repo <dir> --ref <ref> [--budget-bytes N] [--with-packet] [--json]",
+			body:     "Expands one reference from context to its full declaration after checking the whole file is unchanged.",
+			valued:   []string{"--repo", "--ref", "--budget-bytes"},
+			switches: []string{"--with-packet"},
+			required: []string{"--repo", "--ref"},
+			missing:  "both --repo <dir> and --ref <ref> are required",
+			write:    contextExpand,
+		}},
+	},
+	{
+		name:    "collect",
+		summary: "Collects verified literal search hits into a packet-v1 document.\n\nNext action: provide --repo and a single-line literal with --query.",
+		defaultLeaf: &leaf{
+			usage:    "ownscout collect --repo <dir> --query <literal> [--ext <ext>] [--limit N] [--json]",
+			body:     "Searches a Git working-tree root with bfd and bgrep, hashes each matching line, rechecks it, and emits one verified packet-v1 JSON document on stdout.",
+			valued:   []string{"--repo", "--query", "--ext", "--limit"},
+			switches: []string{"--json"},
+			required: []string{"--repo", "--query"},
+			missing:  "both --repo <dir> and --query <literal> are required",
+			write:    collectPacket,
+		},
 	},
 	{
 		name:    "contract",
@@ -128,7 +172,7 @@ var rootUsage = buildRootUsage()
 
 func buildRootUsage() string {
 	var b strings.Builder
-	b.WriteString("OwnScout — local repository evidence checks\n\nUsage:")
+	b.WriteString("OwnScout — verified local context and evidence\n\nUsage:")
 	for _, g := range commands {
 		for _, line := range g.usageLines() {
 			b.WriteString("\n  " + line)
@@ -160,7 +204,10 @@ func (g *group) usageLines() []string {
 	if g.direct != nil {
 		return []string{g.usage}
 	}
-	lines := make([]string, 0, len(g.leaves))
+	lines := make([]string, 0, len(g.leaves)+1)
+	if g.defaultLeaf != nil {
+		lines = append(lines, g.defaultLeaf.usage)
+	}
 	for _, l := range g.leaves {
 		lines = append(lines, l.usage)
 	}
@@ -184,6 +231,14 @@ func (g *group) run(args []string, out io.Writer) int {
 		}
 		return g.direct(out)
 	}
+	if g.defaultLeaf != nil {
+		if len(args) > 0 {
+			if l := g.findLeaf(args[0]); l != nil {
+				return l.run(g.name, args[1:], out)
+			}
+		}
+		return g.defaultLeaf.run(g.name, args, out)
+	}
 	if len(args) == 0 {
 		return usageFailureWithJSON(out, withArticle(g.name)+" subcommand is required", helpRef, false)
 	}
@@ -198,6 +253,9 @@ func (g *group) run(args []string, out io.Writer) int {
 // writes its single result. args follow the leaf name.
 func (l *leaf) run(groupName string, args []string, out io.Writer) int {
 	helpRef := "ownscout " + groupName + " " + l.name + " --help"
+	if l.name == "" {
+		helpRef = "ownscout " + groupName + " --help"
+	}
 	valued := make(map[string]bool, len(l.valued))
 	for _, name := range l.valued {
 		valued[name] = true
@@ -214,6 +272,9 @@ func (l *leaf) run(groupName string, args []string, out io.Writer) int {
 			}
 			return usageFailureWithJSON(out, message, helpRef, jsonOutput)
 		}
+	}
+	if l.write != nil {
+		return l.write(flags, jsonOutput, out)
 	}
 	data, code := l.handler(flags)
 	return result(out, jsonOutput, data, code)

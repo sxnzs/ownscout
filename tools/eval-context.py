@@ -10,7 +10,7 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-ENGINE = ROOT / "bin" / "ownscout-blood"
+ENGINE = ROOT / "bin" / "ownscout"
 
 
 def git(*args, cwd=ROOT):
@@ -54,14 +54,14 @@ def cases(tree, revision):
             continue
         git("checkout", "-q", "--detach", parent, cwd=tree)
         run = subprocess.run(
-            [ENGINE, "context", "--repo", tree, "--query=" + title, "--json",
+            [ENGINE, "context", "--repo", tree, "--query", title, "--json",
              "--limit", "3", "--budget-bytes", "8192"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         if run.returncode == 1:
             ranked = []
         elif run.returncode:
-            raise RuntimeError(f"{commit}: {run.stderr}")
+            raise RuntimeError(f"{commit}: {run.stderr or run.stdout}")
         else:
             result = json.loads(run.stdout)
             if result["index"]["files"] != len(files) or result["index"].get("skipped"):

@@ -5,11 +5,14 @@ import { createHash } from "node:crypto";
 
 const VERSION = "0.1.0";
 const MAX_INPUT = 1 << 20;
-const rootUsage = `OwnScout — local repository evidence checks
+const rootUsage = `OwnScout — verified local context and evidence
 
 Usage:
   ownscout doctor
   ownscout version
+  ownscout context --repo <dir> --query <question> [--limit N] [--budget-bytes N] [--tests] [--cache] [--with-packet] [--json]
+  ownscout context expand --repo <dir> --ref <ref> [--budget-bytes N] [--with-packet] [--json]
+  ownscout collect --repo <dir> --query <literal> [--ext <ext>] [--limit N] [--json]
   ownscout contract validate --packet <file> [--json]
   ownscout evidence verify --repo <dir> --packet <file> [--relocate] [--json]
   ownscout ledger verify --ledger <file> [--json]

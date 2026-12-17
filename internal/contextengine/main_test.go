@@ -1,4 +1,4 @@
-package main
+package contextengine
 
 import (
 	"bytes"
@@ -74,8 +74,8 @@ func TestBloodEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	opts := options{repo: root, query: query, ext: "txt", limit: 2}
-	data, err := collect(opts)
+	opts := CollectOptions{Repo: root, Query: query, Ext: "txt", Limit: 2}
+	data, err := Collect(opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,12 +95,12 @@ func TestBloodEndToEnd(t *testing.T) {
 	if err != nil || report.Ok || !strings.Contains(report.Results[1].Message, "relocates") {
 		t.Fatalf("stale packet: %+v, %v", report, err)
 	}
-	opts.limit = 1
-	if out, err := collect(opts); err == nil || !strings.Contains(err.Error(), "--limit") || out != nil {
+	opts.Limit = 1
+	if out, err := Collect(opts); err == nil || !strings.Contains(err.Error(), "--limit") || out != nil {
 		t.Fatalf("expected budget failure without a packet, got %s, %v", out, err)
 	}
-	opts.query = "absent"
-	if out, err := collect(opts); !errors.Is(err, errNoMatch) || out != nil {
+	opts.Query = "absent"
+	if out, err := Collect(opts); !errors.Is(err, ErrNoMatch) || out != nil {
 		t.Fatalf("expected no match without a packet, got %s, %v", out, err)
 	}
 }

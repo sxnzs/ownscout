@@ -7,8 +7,8 @@ const gofold = @import("gofold.zig");
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 pub const RootUsage =
-    "OwnScout — local repository evidence checks\n\n" ++
-    "Usage:\n  ownscout doctor\n  ownscout version\n  ownscout contract validate --packet <file> [--json]\n  ownscout evidence verify --repo <dir> --packet <file> [--relocate] [--json]\n  ownscout ledger verify --ledger <file> [--json]\n  ownscout ledger rotate --ledger <file> [--json]\n  ownscout node bind --packet <file> [--json]\n  ownscout node verify --repo <dir> --packet <file> --envelope <file> --ledger <file> [--relocate] [--json]\n\n" ++
+    "OwnScout — verified local context and evidence\n\n" ++
+    "Usage:\n  ownscout doctor\n  ownscout version\n  ownscout context --repo <dir> --query <question> [--limit N] [--budget-bytes N] [--tests] [--cache] [--with-packet] [--json]\n  ownscout context expand --repo <dir> --ref <ref> [--budget-bytes N] [--with-packet] [--json]\n  ownscout collect --repo <dir> --query <literal> [--ext <ext>] [--limit N] [--json]\n  ownscout contract validate --packet <file> [--json]\n  ownscout evidence verify --repo <dir> --packet <file> [--relocate] [--json]\n  ownscout ledger verify --ledger <file> [--json]\n  ownscout ledger rotate --ledger <file> [--json]\n  ownscout node bind --packet <file> [--json]\n  ownscout node verify --repo <dir> --packet <file> --envelope <file> --ledger <file> [--relocate] [--json]\n\n" ++
     "Use \"ownscout <command> --help\" for command details.";
 
 pub const RunResult = struct { output: []u8, code: u8 };

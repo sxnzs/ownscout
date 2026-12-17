@@ -1,4 +1,4 @@
-package main
+package contextengine
 
 import (
 	"bufio"
@@ -69,13 +69,13 @@ func batches(paths []string) iter.Seq[[]string] {
 	}
 }
 
-func search(root string, opts options, packet *contract.Packet) error {
-	paths, err := discover(root, opts.ext)
+func search(root string, opts CollectOptions, packet *contract.Packet) error {
+	paths, err := discover(root, opts.Ext)
 	if err != nil {
 		return err
 	}
 	for batch := range batches(paths) {
-		if err := searchBatch(root, opts.query, batch, packet); err != nil {
+		if err := searchBatch(root, opts.Query, batch, packet); err != nil {
 			return err
 		}
 	}

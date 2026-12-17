@@ -1,8 +1,9 @@
-package main
+package contextengine
 
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -52,21 +53,12 @@ func TestContextWorkflow(t *testing.T) {
 	if err := os.Symlink(file, filepath.Join(repo, "alias.go")); err != nil {
 		t.Fatal(err)
 	}
-	run := func(status int, mode string, args ...string) []byte {
-		t.Helper()
-		var out, diagnostic bytes.Buffer
-		code := contextCommand(mode, append([]string{"--repo", repo}, args...), &out, &diagnostic)
-		if code != status || (code != 0 && (out.Len() != 0 || diagnostic.Len() == 0)) {
-			t.Fatalf("%s %v: exit %d, out=%q, err=%q", mode, args, code, &out, &diagnostic)
-		}
-		return out.Bytes()
-	}
-	query := []string{"--query", "credit limit", "--json", "--cache", "--with-packet", "--budget-bytes", "4096"}
+	query := QueryOptions{Repo: repo, Query: "credit limit", Limit: 6, Budget: 4096, Cache: true, JSON: true, Packet: true}
 	check := func(reused int) response {
 		t.Helper()
-		data := run(0, "context", query...)
+		data, err := Run(query)
 		var r response
-		if err := json.Unmarshal(data, &r); err != nil || len(data) > 4096 || len(r.Results) != 2 ||
+		if err != nil || json.Unmarshal(data, &r) != nil || len(data) > 4096 || len(r.Results) != 2 ||
 			r.Index.Files != 2 || r.Index.Reused != reused || len(r.Index.Skipped) != 1 ||
 			r.Results[0].Path != file || r.Results[0].Last >= 20 || r.Packet == nil {
 			t.Fatalf("unexpected context: %s, %v", data, err)
@@ -90,15 +82,21 @@ func TestContextWorkflow(t *testing.T) {
 	if ref != warm.Results[0].Ref {
 		t.Fatal("cache changed the selected reference")
 	}
-	expanded := run(0, "expand", "--ref", ref)
-	if !bytes.Contains(expanded, []byte("return 99\n}")) {
-		t.Fatalf("did not expand to complete definition: %s", expanded)
+	expanded, err := Run(QueryOptions{Repo: repo, Ref: ref, Limit: 1, Budget: 65536, Tests: true})
+	if err != nil || !bytes.Contains(expanded, []byte("return 99\n}")) {
+		t.Fatalf("did not expand to complete definition: %s %v", expanded, err)
 	}
-	run(2, "expand", "--ref", ref, "--budget-bytes", "100")
-	run(2, "context", "--query", "credit", "--budget-bytes", "30")
+	if _, err := Run(QueryOptions{Repo: repo, Ref: ref, Limit: 1, Budget: 100, Tests: true}); !errors.Is(err, ErrBudget) {
+		t.Fatalf("expand budget: %v", err)
+	}
+	if _, err := Run(QueryOptions{Repo: repo, Query: "credit", Limit: 6, Budget: 30}); !errors.Is(err, ErrBudget) {
+		t.Fatalf("query budget: %v", err)
+	}
 	// Change only the tail, keeping HEAD and the cited preview unchanged.
 	write(t, repo, file, strings.Replace(src, "99", "55", 1))
-	run(1, "expand", "--ref", ref)
+	if _, err := Run(QueryOptions{Repo: repo, Ref: ref, Limit: 1, Budget: 65536, Tests: true}); !errors.Is(err, ErrStale) {
+		t.Fatalf("stale expand: %v", err)
+	}
 	updated := check(1)
 	if updated.Results[0].Ref == ref {
 		t.Fatal("dirty edit reused old reference")
@@ -106,7 +104,10 @@ func TestContextWorkflow(t *testing.T) {
 	if err := os.Remove(filepath.Join(repo, "scratch.go")); err != nil {
 		t.Fatal(err)
 	}
-	run(1, "context", "--query", "nonexistenttoken")
-	run(2, "context", "--query", "credit", "--with-packet")
-	run(2, "expand", "--ref", "missing")
+	if _, err := Run(QueryOptions{Repo: repo, Query: "nonexistenttoken", Limit: 6, Budget: 4096}); !errors.Is(err, ErrNoContext) {
+		t.Fatalf("no context: %v", err)
+	}
+	if _, err := Run(QueryOptions{Repo: repo, Ref: "missing", Limit: 1, Budget: 65536, Tests: true}); !errors.Is(err, ErrStale) {
+		t.Fatalf("missing reference: %v", err)
+	}
 }

@@ -4,7 +4,14 @@ $1 ~ /^ownscout/ {
     if ($NF != "0.0%") next
     key = $1 $2
     sub(/:[0-9]+:/, ":", key)
-    if (key in exempt) justified[++j] = $1 $2
+    matched = (key in exempt)
+    for (e in exempt) {
+        if (substr(e, length(e)) == "*" && index(key, substr(e, 1, length(e) - 1)) == 1) {
+            matched = 1
+            break
+        }
+    }
+    if (matched) justified[++j] = $1 $2
     else unexplained[++u] = $1 $2
 }
 END {

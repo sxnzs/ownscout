@@ -3,7 +3,7 @@ use crate::{contract, evidence, ledger, node, packet, sha256};
 use std::fs;
 use std::io::Read;
 
-const ROOT_USAGE: &str = "OwnScout — local repository evidence checks\n\nUsage:\n  ownscout doctor\n  ownscout version\n  ownscout contract validate --packet <file> [--json]\n  ownscout evidence verify --repo <dir> --packet <file> [--relocate] [--json]\n  ownscout ledger verify --ledger <file> [--json]\n  ownscout ledger rotate --ledger <file> [--json]\n  ownscout node bind --packet <file> [--json]\n  ownscout node verify --repo <dir> --packet <file> --envelope <file> --ledger <file> [--relocate] [--json]\n\nUse \"ownscout <command> --help\" for command details.";
+const ROOT_USAGE: &str = "OwnScout — verified local context and evidence\n\nUsage:\n  ownscout doctor\n  ownscout version\n  ownscout context --repo <dir> --query <question> [--limit N] [--budget-bytes N] [--tests] [--cache] [--with-packet] [--json]\n  ownscout context expand --repo <dir> --ref <ref> [--budget-bytes N] [--with-packet] [--json]\n  ownscout collect --repo <dir> --query <literal> [--ext <ext>] [--limit N] [--json]\n  ownscout contract validate --packet <file> [--json]\n  ownscout evidence verify --repo <dir> --packet <file> [--relocate] [--json]\n  ownscout ledger verify --ledger <file> [--json]\n  ownscout ledger rotate --ledger <file> [--json]\n  ownscout node bind --packet <file> [--json]\n  ownscout node verify --repo <dir> --packet <file> --envelope <file> --ledger <file> [--relocate] [--json]\n\nUse \"ownscout <command> --help\" for command details.";
 
 pub fn run(args: &[String]) -> (String, i32) {
     if args.is_empty() {

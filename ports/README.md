@@ -36,9 +36,11 @@ make ports
 
 ## Use
 
-Each binary is a drop-in replacement for the Go CLI described in the
-[top-level README](../README.md): the commands, flags, JSON shape and exit codes
-are identical. Substitute any port binary for `bin/ownscout`:
+Each binary reproduces the verifier command surface of the Go CLI described in
+the [top-level README](../README.md): the commands, flags, JSON shape and exit
+codes are identical for the ported commands. The Go-only `context` and
+`collect` commands need Blood tools (`bfd`, `bgrep`) and are not port targets.
+Substitute any port binary for `bin/ownscout` on verifier commands:
 
 ```bash
 ports/rust/target/release/ownscout doctor

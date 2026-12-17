@@ -11,7 +11,7 @@ all verified byte-for-byte against the same recorded trace corpus.
 | Zig | `ports/zig/zig-out/bin/ownscout` | 35/35 | 249/249 | 37 | none (`.dependencies = .{}`) |
 | Rust | `ports/rust/target/release/ownscout` | 35/35 | 249/249 | 38 | none (empty `[dependencies]`) |
 
-The Go reference's observable behaviour is unchanged: 78 tests,
+The Go reference has 87 tests,
 `node` 98.7% / `nodepacket` 94.5% coverage, `go test -race` clean. Evidence
 verification hashes cited ranges in place (no intermediate copies), with a
 differential reference kept in the test package, and `evidence verify --relocate`
@@ -191,9 +191,12 @@ error-chain method cannot be ported wrongly, a ledger path check can.
 
 Current reading: `cmd` 100%, `cli` 92.1%, `contract` 89.3%, `evidence` 87.1%,
 `ledger` 77.1%, `node` 83.8%, `nodepacket` 83.5%, with two exempt functions: the
-`evidence.VerifyPacket` wrapper, which the Blood collector, unit tests and benchmarks call
+`evidence.VerifyPacket` wrapper, which the context engine, unit tests and benchmarks call
 because no corpus case can invoke a Go API, and `ValidationError.Unwrap`, which is
-reached only if something wraps that error and nothing does. `ledger` is still the
+reached only if something wraps that error and nothing does. The Go-only verified
+context engine (`internal/contextengine`) and its CLI adapter are outside the
+ported parity corpus; they are covered by the Go test suite and `make
+context-eval`, and are excluded from the parity coverage reading. `ledger` is still the
 low package - the ledger shape cases lifted it from 71.1% and covered
 `ledger.isPathPrefix` - and it is where every gap of this shape has been found, so
 it is the first place to look next.

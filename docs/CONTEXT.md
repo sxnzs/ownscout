@@ -1,9 +1,11 @@
 # Verified Go context
 
-`ownscout-blood context` is a local retrieval tool. It ranks declarations
+`ownscout context` is the core local context engine. It ranks declarations
 rather than generating an answer. Start with a question or identifier, inspect
-the first few excerpts, then use `expand` to read a full declaration. No model
-or service is needed. See the [worked example](../README.md#ask-about-a-go-checkout).
+the first few excerpts, then use `ownscout context expand` to read a full
+declaration. No model or service is needed. `ownscout collect` is the literal
+search packet collector built on the same verified-span pipeline. See the
+[worked example](../README.md#ask-about-a-go-checkout).
 
 ## What is searched
 
@@ -36,7 +38,7 @@ shrink to fit, and never split a line. Expansion returns the full declaration
 or fails. Use `--json --with-packet` to export packet-v1 evidence for exactly
 the excerpts you received.
 
-The companion hashes the selected file again before extracting an excerpt,
+The engine hashes the selected file again before extracting an excerpt,
 verifies normalized excerpt hashes against disk, and checks HEAD before
 emitting results. These checks are not an atomic snapshot. Recheck before
 using old evidence. References bind a path and physical declaration range
@@ -45,8 +47,10 @@ no saved session, and do not authenticate the sender.
 
 Exit `0` means verified results, `1` means no matches or a stale/unavailable
 reference, and `2` means usage, tool, read, verification or budget failure.
-Failures go to stderr with no partial result on stdout. Rerun `context` on
-stale references; increase the budget if the first result cannot fit.
+Failures use the standard OwnScout result shape on stdout with no partial
+result; success emits the context schema with `--json` or the human excerpt
+format without it. Rerun `context` on stale references; increase the budget if
+the first result cannot fit.
 
 `--cache` opts into a per-checkout metadata file under the OS user cache
 (`$XDG_CACHE_HOME/ownscout/go-v1` on Linux, normally `~/.cache/ownscout/go-v1`).
@@ -59,7 +63,7 @@ safe. `index.reused` is the count of reused parses.
 
 ## A reproducible outside check
 
-`make context-eval` builds the companion and replays a pinned slice of this
+`make context-eval` builds `ownscout` and replays a pinned slice of this
 repository's history. It needs Python 3, Git history, Go and Blood. The
 script clones locally into a temporary directory. It never builds or
 executes historical code. To inspect individual predictions or run the
