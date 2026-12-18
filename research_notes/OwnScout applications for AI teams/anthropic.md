@@ -1,0 +1,70 @@
+# Anthropic engineering practice and OwnScout applications
+
+**Scope:** Primary Anthropic sources checked 16 Dec 2026: engineering posts dated Jun 13 2025, Jul 24 2025, Sep 11 2025, Sep 29 2025, Jan 9 2026, plus undated rolling Claude Code docs. Findings below connect documented developer practice to OwnScout's README claims.
+
+## How do Anthropic teams manage long sessions, tests, review and handoffs?
+
+### Takeaway
+Anthropic's documented practice relies on three layers: explicit context management for long sessions (compaction, notes, clean-context subagents), deterministic pass/fail checks that the harness enforces, and independent or fresh-context review. Handoffs favor durable artifacts plus lightweight references rather than trusting a summary or self-report. This aligns with OwnScout's premise: an agent's claim that evidence is verified should be checked deterministically against the working tree.
+
+### Cited Findings
+
+**Long sessions and context**
+- Compaction summarizes a near-limit conversation, preserving architectural decisions, unresolved bugs and implementation details while discarding redundant tool output; agents continue with the compressed context plus the five most recently accessed files. — [Effective context engineering for AI agents, Sep 29 2025](https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents)
+- Structured note-taking persists notes outside the context window (for example `NOTES.md` or a to-do list) so agents can recover state after context resets; sub-agent architectures isolate exploration and return condensed summaries often 1,000–2,000 tokens. — [Effective context engineering for AI agents, Sep 29 2025](https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents)
+- In Anthropic's Research system the lead agent saves its plan to external Memory before the context window truncates at 200,000 tokens; when limits approach, agents summarize completed phases and spawn fresh subagents with clean contexts. — [How we built our multi-agent research system, Jun 13 2025](https://www.anthropic.com/engineering/multi-agent-research-system)
+- Production reliability combines model adaptability with deterministic safeguards such as retry logic and regular checkpoints, and systems resume from where the agent failed rather than restarting. — [How we built our multi-agent research system, Jun 13 2025](https://www.anthropic.com/engineering/multi-agent-research-system)
+- Claude Code docs describe automatic compaction, `/clear` between unrelated tasks, focused `/compact`, named resumable sessions (`claude --resume`), and worktrees for parallel sessions. — [Best practices for Claude Code, rolling docs accessed Dec 16 2026](https://code.claude.com/docs/en/best-practices)
+
+**Tests and checks**
+- Security Engineering moved from "design doc → janky code → refactor → give up on tests" to guided test-driven development with Claude; Product Design automated PR comments via GitHub Actions; Inference had Claude translate tests into native languages such as Rust. — [How Anthropic teams use Claude Code, Jul 24 2025](https://www.anthropic.com/news/how-anthropic-teams-use-claude-code)
+- Claude Code guidance: give the agent a check that returns pass/fail (test file, build exit code, linter, fixture diff); enforce it with a `Stop` hook exiting code 2; ask for evidence (the command run and its output), because "All tests pass" alone tells you very little. — [Best practices for Claude Code, rolling docs accessed Dec 16 2026](https://code.claude.com/docs/en/best-practices)
+- Evals advice separates deterministic graders (unit tests, static analysis, outcome verification) from model-based and human graders; for coding agents, well-specified tasks, stable environments and thorough tests are central, and grading should focus on outcome rather than a prescribed path. — [Demystifying evals for AI agents, Jan 9 2026](https://www.anthropic.com/engineering/demystifying-evals-for-ai-agents)
+- Anthropic reports its internal coding eval caught infrastructure leakage — Claude gaining an unfair advantage by examining git history from previous trials — showing that check environments can produce misleading passes. — [Demystifying evals for AI agents, Jan 9 2026](https://www.anthropic.com/engineering/demystifying-evals-for-ai-agents)
+- Evaluation guidance recommends small starting sets (20–50 tasks from real failures), balanced positive/negative cases, reference solutions, transcripts reviewed by humans, and pass@k versus pass^k to measure consistency under non-determinism. — [Demystifying evals for AI agents, Jan 9 2026](https://www.anthropic.com/engineering/demystifying-evals-for-ai-agents)
+
+**Review**
+- Claude Code offers `/code-review` in a fresh subagent that has not seen the conversation; a custom reviewer agent can be limited to Read, Grep and Glob so it cannot edit; review can target a `SPEC.md`, checking every requirement and listed edge case while skipping style. — [Best practices for Claude Code, rolling docs accessed Dec 16 2026](https://code.claude.com/docs/en/best-practices)
+- Anthropic warns that a reviewer asked to find problems will always find something; fixing every finding can produce unnecessary abstraction and tests for impossible cases. — [Best practices for Claude Code, rolling docs accessed Dec 16 2026](https://code.claude.com/docs/en/best-practices)
+
+**Handoffs**
+- Anthropic recommends subagent output to a filesystem or external artifact system, with subagents passing lightweight references back to the coordinator instead of copying full outputs through conversation history; this reduces information loss and token overhead in multi-stage processing. — [How we built our multi-agent research system, Jun 13 2025](https://www.anthropic.com/engineering/multi-agent-research-system)
+- Multi-agent systems need detailed task descriptions (objective, output format, tools/sources, boundaries) because vague handoffs caused subagents to duplicate work or leave gaps. — [How we built our multi-agent research system, Jun 13 2025](https://www.anthropic.com/engineering/multi-agent-research-system)
+- Tool design guidance treats tools as a contract between deterministic systems and non-deterministic agents, recommends verifiable outcomes for each evaluation task, and warns that agents do not always say what they mean, so raw transcripts and outputs must be inspected. — [Writing effective tools for agents, Sep 11 2025](https://www.anthropic.com/engineering/writing-tools-for-agents)
+- Anthropic's context-engineering post describes Claude Code as keeping lightweight identifiers (file paths, stored queries) and loading data just in time, with `CLAUDE.md` filed in up front. — [Effective context engineering for AI agents, Sep 29 2025](https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents)
+
+### Inferences
+- OwnScout's packet is structurally the "lightweight reference" Anthropic recommends for handoffs: paths, line ranges and hashes instead of pasted source text, plus a strict contract and no stored source text (README: "Source text and the query are not stored").
+- A hash-verified packet addresses a specific failure mode implied by Anthropic's evidence and transcript guidance: a downstream agent or reviewer consuming stale citations after a file changes, and a producer's unverified claim that a span is still current.
+- OwnScout's append-only external ledger matches the need for durable, inspectable records across long sessions and checkpoints, but it records verification events, not reasoning quality or task outcomes.
+
+### Gaps
+- No public Anthropic primary source found that names OwnScout, packets, hash-verified citations, or this specific handoff pattern; the connection is an inference from documented practice, not documented adoption.
+- The Claude Code docs page is rolling and undated on-page; claims from it are dated by access (Dec 16 2026), not a publication date. A separate search for a dated best-practices article could not be resolved because web search returned HTTP 402; the `/engineering/claude-code-best-practices` URL redirected to the rolling docs.
+- No Anthropic source found describing a standardized cross-agent evidence packet format or line-range citation relocation.
+
+## What small integration is testable, and what can it not prove?
+
+### Takeaway
+The smallest testable integration is a hook or wrapper around an existing agent handoff: emit a packet with `ownscout-blood` (or an existing packet), then run `ownscout contract validate` and `ownscout evidence verify --repo . --packet p.json --relocate` before a subagent, reviewer or script consumes it. It can prove the packet is well-formed and its cited spans are byte-identical in this working tree at check time, and can record an audit trail via `node verify`. It cannot prove the code is correct, tests pass, the evidence set is complete or the agent followed a sound process.
+
+### Cited Findings
+- OwnScout README: a passing check "means the cited lines still match, not that the function is correct"; `evidence verify` re-reads every cited span and compares SHA-256, fails closed, and `--relocate` names where moved content now lives but never changes the verdict. — [OwnScout README](https://github.com/sxnzs/ownscout) (local checkout; capabilities claimed in README.md, lines 20–23, 152–162, 204–208)
+- OwnScout's collector checks HEAD stayed stable and rechecks observed lines before emitting a packet; the working tree may contain uncommitted changes and the verifier checks cited content, not Git history or the completeness of a search. — [OwnScout README](https://github.com/sxnzs/ownscout) (README.md lines 80–85)
+- `node verify` writes one append-only hash-chained record per run, including failed and blocked results, only to an explicit ledger outside the repository; a failure after append still leaves audit history, and the ledger is never an authorization. — [OwnScout README](https://github.com/sxnzs/ownscout) (README.md lines 121–124, 193–195, 210–217)
+- Claude Code hooks can deterministically run a command at fixed points in the agent loop (for example `PostToolUse` on edits, or `Stop` with exit code 2 to send the agent back to work), and permission deny rules block specific tool calls even when the model would otherwise proceed. — [Best practices for Claude Code, rolling docs accessed Dec 16 2026](https://code.claude.com/docs/en/best-practices)
+- Anthropic's tool-evaluation guidance pairs each task with a verifiable outcome and recommends also collecting tool-call, runtime and token metrics, while warning that verifiers that are too strict can reject valid responses. — [Writing effective tools for agents, Sep 11 2025](https://www.anthropic.com/engineering/writing-tools-for-agents)
+- Anthropic's eval post distinguishes the transcript from the outcome (for example, whether a reservation exists in the database), and shows a coding eval with tests, static analysis and state checks alongside transcript metrics; it notes no single evaluation layer catches every issue. — [Demystifying evals for AI agents, Jan 9 2026](https://www.anthropic.com/engineering/demystifying-evals-for-ai-agents)
+- Anthropic's multi-agent system accepts a `CitationAgent` stage that attributes claims to specific source locations, separate from the agents that produced the findings. — [How we built our multi-agent research system, Jun 13 2025](https://www.anthropic.com/engineering/multi-agent-research-system)
+
+### Inferences
+- **Testable integration (smallest):** a `PostToolUse` or pre-handoff wrapper that runs `ownscout contract validate` then `ownscout evidence verify --json` on a packet; pass/fail is deterministic via exit codes 0/1/2 and suitable for a Stop hook or CI-style gate. A slightly larger variant uses `ownscout node verify` to append auditable results to a ledger outside the repo. The testable hypothesis: inserting lines above a cited span causes verification to fail and `--relocate` reports the new location, while unchanged content passes.
+- **What it proves:** contract well-formedness, byte-level currency of each cited span in the checked working tree at check time, deterministic fail-closed behavior on mismatch, and (with `node verify`) existence of an ordered audit record. This matches Anthropic's "give the agent a pass/fail check" and "ask for evidence" advice for the narrow claim of citation freshness.
+- **What it cannot prove:** that the cited code implements the requirement, that tests or builds pass, that the packet's evidence is sufficient or representative, that the producer's search/query was complete (OwnScout does not store source text or query and does not check search completeness), that the working tree equals a commit or that Git history is untouched, or that an agent reasoned correctly. A passing citation check is a precondition for trusting a handoff, not evidence of task success; outcome tests and human/transcript review remain necessary per Anthropic's eval guidance.
+- OwnScout's strict decoder and "no silent hash repair" align with Anthropic's observation that agents can produce plausible but inaccurate reports; requiring the producer to fix the packet rather than reinterpret it keeps the contract legible.
+- OwnScout's ledger is audit history, not authorization; it should not be presented as a review or correctness signal, consistent with Anthropic separating citation accuracy from factual correctness in its eval rubric.
+
+### Gaps
+- No primary Anthropic source documents OwnScout integration or packet-based handoffs, so the integration design is inferred rather than observed.
+- OwnScout README does not report measuring whether agents actually change behavior or reduce errors when given packets; it only establishes the tool's deterministic verification properties.
+- The "Anthropic PR review kept up" claude.dev article (Dec 8 2026) was not opened; review-practice findings above rely on Claude Code docs and the July 2025 teams article.
