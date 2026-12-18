@@ -28,6 +28,31 @@ search packet collector built on the same verified-span pipeline. See the
   `matched` and `via` describe the declaration, not necessarily the visible
   window. `omitted` counts ranked declarations outside the response.
 
+## Response shape
+
+The JSON response is a verified slice, not a raw search dump:
+
+- `context_id` identifies the query or expansion against the current commit.
+- `lead` is a deterministic one-sentence summary of the top verified match. It
+  is not a generated semantic answer; ranking relevance remains the reader's
+  judgement.
+- `index` reports parsed files, reused parses and skipped malformed files.
+- `results` are ranked excerpts with a stable `id` (`E1`, `E2`, ...), `path`,
+  `symbol`, line range, matching terms, optional call `via`, excerpt `text`,
+  `content_hash`, `freshness` (`current`), and an expand `ref`.
+- `relations` lists directed call hints (`from`, `from_id`, `to`, `to_id`,
+  `kind`, `basis`) among the returned declarations. These are syntax hints,
+  not type-checked facts.
+- `uncertainty` states the limits that apply to this response, such as lexical
+  ranking, truncated previews, skipped files and omitted declarations.
+- `omitted` counts ranked declarations outside the response.
+- `next` lists concrete follow-up commands, starting with the expand handle.
+- `packet` appears with `--json --with-packet` and is reusable packet-v1
+  evidence for exactly the displayed excerpts.
+
+Human output shows the same `id`, hash, freshness, relations, uncertainty
+and next actions.
+
 ## What can be reused
 
 `--budget-bytes` limits the **whole serialized response**, including metadata,

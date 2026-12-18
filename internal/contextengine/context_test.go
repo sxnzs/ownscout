@@ -60,6 +60,8 @@ func TestContextWorkflow(t *testing.T) {
 		var r response
 		if err != nil || json.Unmarshal(data, &r) != nil || len(data) > 4096 || len(r.Results) != 2 ||
 			r.Index.Files != 2 || r.Index.Reused != reused || len(r.Index.Skipped) != 1 ||
+			r.ContextID == "" || r.Lead == "" || len(r.Uncertainty) == 0 || len(r.Next) == 0 ||
+			r.Results[0].ID != "E1" || r.Results[0].Freshness != "current" || !strings.HasPrefix(r.Results[0].ContentHash, "sha256:") ||
 			r.Results[0].Path != file || r.Results[0].Last >= 20 || r.Packet == nil {
 			t.Fatalf("unexpected context: %s, %v", data, err)
 		}

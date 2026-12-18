@@ -70,10 +70,12 @@ bin/ownscout context --repo . \
 ```
 
 `ownscout context` ranks Go declarations and returns **verified code
-excerpts**, matching terms, possible call relationships, omitted counts and
-references. For this question look for `rejectLedgerInsideRepo`. The verifier
-checks the lines against disk; it cannot tell whether the ranking answers your
-question.
+excerpts**: a deterministic `lead`, stable `E1`-style excerpt IDs with content
+hashes and `current` freshness, syntax-only call `relations`, `uncertainty`,
+an `omitted` count, `next` actions and expand `ref`s. For this question look
+for `rejectLedgerInsideRepo`. The verifier checks the lines against disk; it
+cannot tell whether the ranking answers your question. The full response shape
+is in [docs/CONTEXT.md](docs/CONTEXT.md#response-shape).
 
 To save a result, expand just one declaration and recheck the original evidence:
 
