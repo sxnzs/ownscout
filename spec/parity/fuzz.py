@@ -146,9 +146,6 @@ def mutate_json(data, rng):
             set_path(root, path, rng.randrange(0, 1000000))
     else:
         root = value
-    if rng.randrange(4) == 0:
-        text = json.dumps(root)
-        return text.encode()
     return json.dumps(root).encode()
 
 

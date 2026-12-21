@@ -22,13 +22,93 @@ Usage:
 
 Use "ownscout <command> --help" for command details.`;
 
-type AnyObj = { [key: string]: any };
+type UnknownObj = Record<string, unknown>;
+type AnyObj = UnknownObj;
+type SchemaArray = { array: Schema };
+type SchemaObject = { [key: string]: Schema };
+type Schema = "string" | "boolean" | "int" | "int64" | SchemaArray | SchemaObject;
+type Evidence = {
+  evidence_id?: string;
+  kind?: string;
+  path?: string;
+  commit?: string;
+  line_start?: number;
+  line_end?: number;
+  source?: string;
+  content_hash?: string;
+  collected_at?: string;
+  verifier_status?: string;
+  [key: string]: unknown;
+};
+type Freshness = {
+  head_commit?: string;
+  head_anchor?: string;
+  status?: string;
+  current?: boolean;
+  is_current?: boolean;
+  checked_at?: string;
+};
+type Authorization = { level?: string; reason?: string };
+type Budget = { max_evidence?: number; used_evidence?: number; max_bytes?: number; used_bytes?: number };
+type Provenance = { collector?: string; tool?: string; version?: string; tool_version?: string; [key: string]: unknown };
+type Packet = {
+  packet_id?: string;
+  schema_version?: string;
+  repo_root?: string;
+  head_commit?: string;
+  request_id?: string;
+  issued_at?: string;
+  outcome?: string;
+  freshness?: Freshness;
+  authorization?: Authorization;
+  budget?: Budget;
+  evidence?: Array<Evidence | null>;
+  degradations?: string[];
+  provenance?: Provenance;
+  packet_hash?: string;
+};
+type EnvelopeNode = { node_id: string; depends_on: string[]; verifier: string; evidence_ids: string[] };
+type Envelope = { schema_version: string; envelope_id: string; packet_id: string; packet_binding_sha256: string; nodes: EnvelopeNode[] };
+type NodeResult = { node_id: string; status: string; reason?: string };
+type LedgerRecord = {
+  schema_version: string;
+  seq: number;
+  prev_record_hash: string;
+  record_hash: string;
+  envelope_sha256: string;
+  packet_binding_sha256: string;
+  ownscout_version: string;
+  node_results: NodeResult[];
+};
+type LedgerStore = { path: string; fd: number; list: LedgerRecord[] };
+type VerifyReport = { ok: boolean; results: Verification[]; verified: number; failed: number; skipped: number };
+type EvalResult = { ok: boolean; results: NodeResult[] };
+type LedgerNum = { __num: string };
+type LedgerJsonValue = string | boolean | null | LedgerNum | LedgerJsonValue[] | { [key: string]: LedgerJsonValue };
 type Violation = { rule: string; field: string; message: string };
+
+function errMsg(e: unknown): string {
+  if (e instanceof Error) return e.message;
+  if (typeof e === "object" && e !== null && "message" in e) return String((e as { message: unknown }).message);
+  return String(e);
+}
+function errCode(e: unknown): string | undefined {
+  return typeof e === "object" && e !== null && "code" in e ? String((e as { code: unknown }).code) : undefined;
+}
+function isSchemaArray(schema: Schema): schema is SchemaArray {
+  return typeof schema === "object" && schema !== null && "array" in schema;
+}
+function isLedgerNum(v: unknown): v is LedgerNum {
+  return typeof v === "object" && v !== null && "__num" in v && typeof (v as { __num: unknown }).__num === "string";
+}
+function isObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
 
 function sha256(data: string | Buffer): string {
   return createHash("sha256").update(data).digest("hex");
 }
-function goJson(value: any): string {
+function goJson(value: unknown): string {
   return JSON.stringify(value).replace(/[\u2028\u2029&<>]/g, c =>
     c === "&" ? "\\u0026" : c === "<" ? "\\u003c" : c === ">" ? "\\u003e" :
     c === "\u2028" ? "\\u2028" : "\\u2029");
@@ -189,10 +269,10 @@ class StrictParser {
     if (this.s.startsWith("true", this.i) || this.s.startsWith("false", this.i)) return "boolean";
     return "number";
   }
-  private requireType(schema: any, fieldPath: string, goType: string): void {
+  private requireType(schema: Schema, fieldPath: string, goType: string): void {
     if (!this.goErrors || this.s.startsWith("null", this.i)) return;
     const actual = this.wireType();
-    const expected = schema?.array ? "array" : schema && typeof schema === "object" ? "object" :
+    const expected = isSchemaArray(schema) ? "array" : schema && typeof schema === "object" ? "object" :
       schema === "string" ? "string" : schema === "boolean" ? "boolean" : "number";
     if (actual !== expected) {
       this.fail(this.goTypeError(actual, fieldPath, goType));
@@ -203,14 +283,14 @@ class StrictParser {
       `Go struct field ${fieldPath}`;
     return `json: cannot unmarshal ${actual} into ${target} of type ${goType}`;
   }
-  parse(schema: any): any {
+  parse(schema: Schema): unknown {
     this.ws();
     const v = this.value(schema, "Packet", "contract.Packet");
     this.ws();
     if (this.i !== this.s.length) this.fail("unexpected data after packet");
     return v;
   }
-  private value(schema: any, fieldPath = "Packet", goType = ""): any {
+  private value(schema: Schema, fieldPath = "Packet", goType = ""): unknown {
     this.ws();
     if (this.i >= this.s.length) this.fail();
     this.requireType(schema, fieldPath, goType);
@@ -241,9 +321,9 @@ class StrictParser {
       }
       return Number(n);
     }
-    if (schema?.array) {
+    if (isSchemaArray(schema)) {
       if (this.s[this.i++] !== "[") this.fail("expected array");
-      const out: any[] = []; this.ws();
+      const out: unknown[] = []; this.ws();
       if (this.s[this.i] === "]") { this.i++; return out; }
       while (true) {
         const itemType = goType === "[]contract.Evidence" ? "contract.Evidence" :
@@ -299,12 +379,12 @@ class StrictParser {
   }
 }
 
-const evidenceSchema = {
+const evidenceSchema: SchemaObject = {
   evidence_id: "string", kind: "string", path: "string", commit: "string",
   line_start: "int", line_end: "int", source: "string", content_hash: "string",
   collected_at: "string", verifier_status: "string"
 };
-const packetSchema = {
+const packetSchema: SchemaObject = {
   packet_id: "string", schema_version: "string", repo_root: "string", head_commit: "string",
   request_id: "string", issued_at: "string", outcome: "string",
   freshness: { head_commit: "string", head_anchor: "string", status: "string", current: "boolean", is_current: "boolean", checked_at: "string" },
@@ -314,9 +394,9 @@ const packetSchema = {
   provenance: { collector: "string", tool: "string", version: "string", tool_version: "string" },
   packet_hash: "string"
 };
-function goFieldType(schema: any, key: string): string {
+function goFieldType(schema: SchemaObject, key: string): string {
   if (schema === packetSchema) {
-    const types: AnyObj = {
+    const types: Record<string, string> = {
       packet_id: "string", schema_version: "string", repo_root: "string", head_commit: "string",
       request_id: "string", issued_at: "string", outcome: "string", packet_hash: "string",
       freshness: "contract.Freshness", authorization: "contract.Authorization",
@@ -374,44 +454,44 @@ function validUnicodeEscapes(s:string):boolean {
 // 1 MiB cap, valid UTF-8, unpaired-surrogate rejection, exact field names,
 // duplicate keys rejected and explicit null rejected, matching
 // internal/nodepacket.Decode.
-function decodePacket(data: Buffer): AnyObj {
+function decodePacket(data: Buffer): Packet {
   if (data.length > MAX_INPUT) throw new Error("input exceeds 1 MiB");
   const text = utf8(data);
   if (!validUnicodeEscapes(text)) throw new Error("invalid Unicode escape");
-  return new StrictParser(text, true, false, true).parse(packetSchema);
+  return new StrictParser(text, true, false, true).parse(packetSchema) as Packet;
 }
-function decodePacketValid(data: Buffer): { packet: AnyObj; violations: Violation[] } {
+function decodePacketValid(data: Buffer): { packet: Packet; violations: Violation[] } {
   if (hasBom(data)) {
     return { packet: {}, violations: [{ rule: "packet_decode", field: "packet", message: "nodepacket: packet: invalid JSON" }] };
   }
   try {
     const packet = decodePacket(data);
     return { packet, violations: validatePacket(packet) };
-  } catch (e: any) {
-    return { packet: {}, violations: [{ rule: "packet_decode", field: "packet", message: "nodepacket: packet: " + e.message }] };
+  } catch (e: unknown) {
+    return { packet: {}, violations: [{ rule: "packet_decode", field: "packet", message: "nodepacket: packet: " + errMsg(e) }] };
   }
 }
 
-const actions: AnyObj = {
+const actions: Record<string, string> = {
   complete: "autonomous_proceed", partial: "bounded_more_evidence", partial_degraded: "autonomous_proceed",
   no_match: "autonomous_proceed", stale: "bounded_refresh", unavailable: "blocked", blocked: "blocked",
   needs_more_evidence: "bounded_more_evidence", failed_verification: "quarantine", budget_exhausted: "human_approval"
 };
-function freshnessEmpty(f: AnyObj): boolean {
+function freshnessEmpty(f: Freshness): boolean {
   return !String(f.head_commit || "").trim() && !String(f.head_anchor || "").trim() &&
     !String(f.status || "").trim() && !f.current && !f.is_current && !String(f.checked_at || "").trim();
 }
-function budgetEmpty(b: AnyObj): boolean {
+function budgetEmpty(b: Budget): boolean {
   return !b.max_evidence && !b.used_evidence && !b.max_bytes && !b.used_bytes;
 }
-function provenanceEmpty(p: AnyObj): boolean {
+function provenanceEmpty(p: Provenance): boolean {
   return !String(p.collector || "").trim() && !String(p.tool || "").trim() &&
     !String(p.version || "").trim() && !String(p.tool_version || "").trim();
 }
-function validatePacket(p: AnyObj): Violation[] {
+function validatePacket(p: Packet): Violation[] {
   const v: Violation[] = [], add = (rule: string, field: string, message: string) => v.push({ rule, field, message });
   for (const [f, x] of [["packet_id",p.packet_id],["schema_version",p.schema_version],["repo_root",p.repo_root],
-    ["head_commit",p.head_commit],["request_id",p.request_id],["issued_at",p.issued_at],["outcome",p.outcome],["packet_hash",p.packet_hash]])
+    ["head_commit",p.head_commit],["request_id",p.request_id],["issued_at",p.issued_at],["outcome",p.outcome],["packet_hash",p.packet_hash]] as const)
     if (typeof x !== "string" || !x.trim()) add("required_field", f, "required field is missing");
   const fresh = p.freshness || {}, auth = p.authorization || {}, budget = p.budget || {}, prov = p.provenance || {};
   if (freshnessEmpty(fresh)) add("required_field","freshness","required field is missing");
@@ -433,10 +513,10 @@ function validatePacket(p: AnyObj): Violation[] {
   const b = budget;
   if (budgetEmpty(b)) add("budget","budget","budget must contain counters");
   else {
-    for (const [f, x] of [["max_evidence",b.max_evidence],["used_evidence",b.used_evidence],["max_bytes",b.max_bytes],["used_bytes",b.used_bytes]])
-      if (x < 0) add("budget","budget."+f,"budget counter cannot be negative");
-    if (b.used_evidence > b.max_evidence) add("budget","budget.used_evidence","used evidence exceeds max_evidence");
-    if (b.used_bytes > b.max_bytes) add("budget","budget.used_bytes","used bytes exceeds max_bytes");
+    for (const [f, x] of [["max_evidence",b.max_evidence],["used_evidence",b.used_evidence],["max_bytes",b.max_bytes],["used_bytes",b.used_bytes]] as const)
+      if ((x ?? 0) < 0) add("budget","budget."+f,"budget counter cannot be negative");
+    if ((b.used_evidence ?? 0) > (b.max_evidence ?? 0)) add("budget","budget.used_evidence","used evidence exceeds max_evidence");
+    if ((b.used_bytes ?? 0) > (b.max_bytes ?? 0)) add("budget","budget.used_bytes","used bytes exceeds max_bytes");
   }
   if (Array.isArray(p.degradations)) {
     p.degradations.forEach((x: string, i: number) => { if (!x.trim()) add("degradations",`degradations[${i}]`,"degradation must not be empty"); });
@@ -447,7 +527,7 @@ function validatePacket(p: AnyObj): Violation[] {
     for (let i=0;i<evidenceList.length;i++) {
       // A null element decodes to Go's zero-valued struct: an empty object whose
       // integer fields are 0, so the line range rules below fire.
-      const e=evidenceList[i]||{}, f=`evidence[${i}]`;
+      const e: Evidence = evidenceList[i]||{}, f=`evidence[${i}]`;
       const lineStart=typeof e.line_start==="number"?e.line_start:0;
       const lineEnd=typeof e.line_end==="number"?e.line_end:0;
       for (const k of ["evidence_id","kind","path","commit","source","content_hash","collected_at","verifier_status"])
@@ -455,43 +535,44 @@ function validatePacket(p: AnyObj): Violation[] {
       if (lineStart < 1) add("malformed_evidence",`${f}.line_start`,"line_start must be at least 1");
       if (lineEnd < 1) add("malformed_evidence",`${f}.line_end`,"line_end must be at least 1");
       if (lineStart >= 1 && lineEnd >= 1 && lineEnd < lineStart) add("malformed_evidence",f,"line_end must be greater than or equal to line_start");
-      if (!["verified","unverified","failed","unavailable","pending"].includes(e.verifier_status)) add("malformed_evidence",`${f}.verifier_status`,"unknown verifier status");
+      if (!["verified","unverified","failed","unavailable","pending"].includes(e.verifier_status ?? "")) add("malformed_evidence",`${f}.verifier_status`,"unknown verifier status");
       if (p.outcome === "complete" && e.verifier_status !== "verified") add("evidence",`${f}.verifier_status`,"complete packet requires verified evidence");
     }
     if (p.outcome === "complete" && evidenceList.length === 0) add("evidence","evidence","complete packet requires at least one evidence entry");
   }
   if (["autonomous","autonomous_proceed","autonomous-proceed"].includes(String(auth.level || "").trim().toLowerCase()) &&
-      ["failed_verification","blocked","unavailable","budget_exhausted"].includes(p.outcome))
+      ["failed_verification","blocked","unavailable","budget_exhausted"].includes(p.outcome ?? ""))
     add("authorization","authorization.level","autonomous authorization is forbidden for this outcome");
   return v;
 }
-function packetCanonical(p: AnyObj): AnyObj {
+function packetCanonical(p: Packet): UnknownObj {
   const f=p.freshness||{}, a=p.authorization||{}, b=p.budget||{}, pr=p.provenance||{};
-  const freshness: AnyObj = {head_commit:f.head_commit||""};
+  const freshness: UnknownObj = {head_commit:f.head_commit||""};
   if (f.head_anchor) freshness.head_anchor=f.head_anchor;
   if (f.status) freshness.status=f.status;
   if (f.current) freshness.current=f.current;
   if (f.is_current) freshness.is_current=f.is_current;
   if (f.checked_at) freshness.checked_at=f.checked_at;
-  const auth: AnyObj={level:a.level||""}; if (a.reason) auth.reason=a.reason;
-  const provenance: AnyObj={}; for (const k of ["collector","tool","version","tool_version"]) if (pr[k]) provenance[k]=pr[k];
+  const auth: UnknownObj={level:a.level||""}; if (a.reason) auth.reason=a.reason;
+  const provenance: UnknownObj={}; for (const k of ["collector","tool","version","tool_version"]) if (pr[k]) provenance[k]=pr[k];
   return {packet_id:p.packet_id||"",schema_version:p.schema_version||"",repo_root:p.repo_root||"",head_commit:p.head_commit||"",
     request_id:p.request_id||"",issued_at:p.issued_at||"",outcome:p.outcome||"",freshness,authorization:auth,
     budget:{max_evidence:b.max_evidence||0,used_evidence:b.used_evidence||0,max_bytes:b.max_bytes||0,used_bytes:b.used_bytes||0},
-    evidence:(p.evidence||[]).map((e:any)=>({evidence_id:e.evidence_id||"",kind:e.kind||"",path:e.path||"",commit:e.commit||"",line_start:e.line_start||0,line_end:e.line_end||0,source:e.source||"",content_hash:e.content_hash||"",collected_at:e.collected_at||"",verifier_status:e.verifier_status||""})),
+    evidence:(p.evidence||[]).map((raw)=> { const e: Evidence = raw||{}; return {evidence_id:e.evidence_id||"",kind:e.kind||"",path:e.path||"",commit:e.commit||"",line_start:e.line_start||0,line_end:e.line_end||0,source:e.source||"",content_hash:e.content_hash||"",collected_at:e.collected_at||"",verifier_status:e.verifier_status||""}; }),
     degradations:p.degradations||[],provenance,packet_hash:""};
 }
 
 // loadPacket is the single packet boundary shared by every command: a read
 // followed by the strict nodepacket decode. The decoder owns the 1 MiB limit,
 // so an oversized packet is a hard decode failure rather than a load error.
-function loadPacket(pth: string): {packet:AnyObj;violations:Violation[]} {
+function loadPacket(pth: string): {packet:Packet;violations:Violation[]} {
   let data:Buffer;
   try{data=fs.readFileSync(pth);}
-  catch(e:any){
-    if(e&&e.code==="ENOENT") throw new Error(`packet file "${pth}" does not exist`);
-    if(e&&e.code==="EISDIR") throw new Error(`read packet "${pth}": read ${pth}: is a directory`);
-    throw new Error(`open packet "${pth}": ${e&&e.message||e}`);
+  catch(e:unknown){
+    const code=errCode(e);
+    if(code==="ENOENT") throw new Error(`packet file "${pth}" does not exist`);
+    if(code==="EISDIR") throw new Error(`read packet "${pth}": read ${pth}: is a directory`);
+    throw new Error(`open packet "${pth}": ${errMsg(e)||String(e)}`);
   }
   // The reference bounds the read before it decodes, so an oversized packet is a
   // load failure rather than a decode failure. Without this the two commands
@@ -507,7 +588,7 @@ function repoRoot(raw:string):string {
   if (!raw) throw new Error("repository root is empty");
   const absolute=path.resolve(raw);
   try { const r=fs.realpathSync(absolute); if (!fs.statSync(r).isDirectory()) throw new Error(`repository "${raw}" is not a directory`); return path.normalize(r); }
-  catch (e:any) { if (e.message.includes("is not a directory")) throw e; throw new Error(`resolve repository root "${raw}": lstat ${absolute}: no such file or directory`); }
+  catch (e: unknown) { if (errMsg(e).includes("is not a directory")) throw e; throw new Error(`resolve repository root "${raw}": lstat ${absolute}: no such file or directory`); }
 }
 function safePath(root:string, raw:string):string {
   if (!raw || path.isAbsolute(raw) || path.parse(raw).root !== "") throw new Error(`evidence path "${raw}" must be repository-relative`);
@@ -658,71 +739,77 @@ export function locationClause(data:Buffer,totalLines:number,lineStart:number,li
   if (!/^[0-9a-fA-F]{64}$/.test(expected)) return "";
   return relocationClause(data,totalLines,lineStart,lineEnd,expected.toLowerCase());
 }
-function verifyEvidence(repo:string,p:AnyObj,options:{relocate:boolean}={relocate:false}):{ok:boolean;results:Verification[];verified:number;failed:number;skipped:number} {  const root=repoRoot(repo), results:Verification[]=[];
-  for (const e of p.evidence||[]) {
-    const r:Verification={evidence_id:e.evidence_id,path:e.path,status:"failed",expected_hash:e.content_hash,line_start:e.line_start,line_end:e.line_end};
+function verifyEvidence(repo:string,p:Packet,options:{relocate:boolean}={relocate:false}):VerifyReport {  const root=repoRoot(repo), results:Verification[]=[];
+  for (const raw of p.evidence||[]) {
+    const e: Evidence = raw||{};
+    const evidenceId = e.evidence_id ?? "", evidencePath = e.path ?? "", contentHash = e.content_hash ?? "";
+    const lineStart = e.line_start ?? 0, lineEnd = e.line_end ?? 0;
+    const r:Verification={evidence_id:evidenceId,path:evidencePath,status:"failed",expected_hash:contentHash,line_start:lineStart,line_end:lineEnd};
     try {
       let fp:string;
-      try { fp=safePath(root,e.path); } catch (x:any) {
-        if (String(x.code)==="ENOENT") throw new Error(`cannot access evidence path "${e.path}": lstat ${path.join(root,e.path)}: no such file or directory`);
+      try { fp=safePath(root,evidencePath); } catch (x:unknown) {
+        if (String(errCode(x))==="ENOENT") throw new Error(`cannot access evidence path "${evidencePath}": lstat ${path.join(root,evidencePath)}: no such file or directory`);
         throw x;
       }
-      const st=fs.lstatSync(fp); if (!st.isFile() || st.isSymbolicLink()) throw new Error(`evidence path "${e.path}" is not a regular file`);
+      const st=fs.lstatSync(fp); if (!st.isFile() || st.isSymbolicLink()) throw new Error(`evidence path "${evidencePath}" is not a regular file`);
       const data=fs.readFileSync(fp);
       const total=countLines(data);
-      if (e.line_start<1 || e.line_end<e.line_start || e.line_end>total) throw new Error(`invalid line range ${e.line_start}-${e.line_end} for ${total} line(s)`+locationClause(data,total,e.line_start,e.line_end,e.content_hash,options));
-      let expected=e.content_hash; if (expected.startsWith("sha256:")) expected=expected.slice(7);
-      if (!/^[0-9a-fA-F]{64}$/.test(expected)) throw new Error(`invalid SHA-256 content hash "${e.content_hash}"`);
-      r.actual_hash=hashSelectedLines(data,e.line_start,e.line_end); if (r.actual_hash!==expected.toLowerCase()) throw new Error(`content hash mismatch: expected ${e.content_hash}, got ${r.actual_hash}`+locationClause(data,total,e.line_start,e.line_end,e.content_hash,options));
+      if (lineStart<1 || lineEnd<lineStart || lineEnd>total) throw new Error(`invalid line range ${lineStart}-${lineEnd} for ${total} line(s)`+locationClause(data,total,lineStart,lineEnd,contentHash,options));
+      let expected=contentHash; if (expected.startsWith("sha256:")) expected=expected.slice(7);
+      if (!/^[0-9a-fA-F]{64}$/.test(expected)) throw new Error(`invalid SHA-256 content hash "${contentHash}"`);
+      r.actual_hash=hashSelectedLines(data,lineStart,lineEnd); if (r.actual_hash!==expected.toLowerCase()) throw new Error(`content hash mismatch: expected ${contentHash}, got ${r.actual_hash}`+locationClause(data,total,lineStart,lineEnd,contentHash,options));
       r.status="verified";
-    } catch (x:any) { r.message=x.message; }
+    } catch (x:unknown) { r.message=errMsg(x); }
     results.push(r);
   }
   const verified=results.filter(x=>x.status==="verified").length, failed=results.filter(x=>x.status==="failed").length, skipped=results.filter(x=>x.status==="skipped").length;
   return {ok:failed===0&&skipped===0,results,verified,failed,skipped};
 }
 
-const envSchema={schema_version:"string",envelope_id:"string",packet_id:"string",packet_binding_sha256:"string",
+const envSchema: SchemaObject={schema_version:"string",envelope_id:"string",packet_id:"string",packet_binding_sha256:"string",
   nodes:{array:{node_id:"string",depends_on:{array:"string"},verifier:"string",evidence_ids:{array:"string"}}}};
-function parseEnvelope(data:Buffer):AnyObj {
+function parseEnvelope(data:Buffer):Envelope {
   if(data.length>MAX_INPUT) throw new Error("envelope exceeds 1048576 byte input limit");
   if(hasBom(data)) throw new Error("invalid JSON");
   const e=new StrictParser(utf8(data)).parse(envSchema);
+  if (!isObject(e)) throw new Error("invalid envelope field type");
   for (const k of ["schema_version","envelope_id","packet_id","packet_binding_sha256","nodes"]) if (!(k in e)) throw new Error("missing required fields");
+  if (!Array.isArray(e.nodes)) throw new Error("invalid envelope field type");
   if (e.nodes.length === 0) throw new Error("nodes must contain at least one node");
   if (typeof e.schema_version !== "string" || typeof e.envelope_id !== "string" || typeof e.packet_id !== "string" ||
       typeof e.packet_binding_sha256 !== "string" || !Array.isArray(e.nodes)) throw new Error("invalid envelope field type");
   for (const n of e.nodes) {
+    if (!isObject(n)) throw new Error("invalid envelope field type");
     for (const k of ["node_id","depends_on","verifier","evidence_ids"]) if (!(k in n)) throw new Error("missing required fields");
     if (typeof n.node_id !== "string" || typeof n.verifier !== "string" ||
         !Array.isArray(n.depends_on) || !Array.isArray(n.evidence_ids) ||
-        n.depends_on.some((x:any)=>typeof x !== "string") || n.evidence_ids.some((x:any)=>typeof x !== "string"))
+        n.depends_on.some((x:unknown)=>typeof x !== "string") || n.evidence_ids.some((x:unknown)=>typeof x !== "string"))
       throw new Error("invalid envelope field type");
   }
-  return e;
+  return e as unknown as Envelope;
 }
 function ident(field:string,x:string):void { if(!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(x)) throw new Error(`${field} "${x}" is not a valid identifier`); }
-function binding(p:AnyObj):string{return sha256(goJson(packetCanonical(p)));}
-function validateEnvelope(env:AnyObj,p:AnyObj,b:string):number[] {
+function binding(p:Packet):string{return sha256(goJson(packetCanonical(p)));}
+function validateEnvelope(env:Envelope,p:Packet,b:string):number[] {
   if(env.nodes.length===0) throw new Error("nodes must contain at least one node");
   if(env.schema_version!=="node-envelope-v1") throw new Error('schema_version must equal "node-envelope-v1"');
   ident("envelope_id",env.envelope_id); ident("packet_id",env.packet_id);
   if(env.packet_id!==p.packet_id) throw new Error("packet_id does not match packet");
   const calc=binding(p); if(b!==calc) throw new Error("binding does not match computed packet binding");
   if(env.packet_binding_sha256!==calc) throw new Error("packet_binding_sha256 does not match computed packet binding");
-  const eids=new Set<string>(); for(const e of p.evidence||[]){ident("packet evidence_id",e.evidence_id);if(eids.has(e.evidence_id))throw new Error(`duplicate packet evidence_id "${e.evidence_id}"`);eids.add(e.evidence_id);}
+  const eids=new Set<string>(); for(const raw of p.evidence||[]){const eid=raw?.evidence_id??"";ident("packet evidence_id",eid);if(eids.has(eid))throw new Error(`duplicate packet evidence_id "${eid}"`);eids.add(eid);}
   const ix=new Map<string,number>(); for(let i=0;i<env.nodes.length;i++){const n=env.nodes[i];ident("node_id",n.node_id);if(ix.has(n.node_id))throw new Error(`duplicate node_id "${n.node_id}"`);ix.set(n.node_id,i);if(n.verifier!=="evidence.current")throw new Error(`node "${n.node_id}": verifier must equal "evidence.current"`);checkRefs("depends_on",n.depends_on);checkRefs("evidence_ids",n.evidence_ids);for(const id of n.evidence_ids)if(!eids.has(id))throw new Error(`node "${n.node_id}": evidence "${id}" is not present in packet`);}
   for(const n of env.nodes)for(const id of n.depends_on){if(id===n.node_id)throw new Error(`node "${n.node_id}": self-dependency`);if(!ix.has(id))throw new Error(`node "${n.node_id}": missing dependency "${id}"`);}
-  const deg=env.nodes.map((n:any)=>n.depends_on.length), depend=env.nodes.map(()=>[] as number[]), ready:number[]=[];
-  env.nodes.forEach((n:any,i:number)=>{if(!deg[i])ready.push(i);for(const d of n.depends_on)depend[ix.get(d)!].push(i);});
+  const deg=env.nodes.map((n:EnvelopeNode)=>n.depends_on.length), depend=env.nodes.map(()=>[] as number[]), ready:number[]=[];
+  env.nodes.forEach((n:EnvelopeNode,i:number)=>{if(!deg[i])ready.push(i);for(const d of n.depends_on)depend[ix.get(d)!].push(i);});
   const order:number[]=[]; while(ready.length){ready.sort((a,z)=>env.nodes[a].node_id.localeCompare(env.nodes[z].node_id));const i=ready.shift()!;order.push(i);for(const c of depend[i])if(--deg[c]===0)ready.push(c);}
   if(order.length!==env.nodes.length)throw new Error("node dependency graph contains a cycle"); return order;
 }
 function checkRefs(field:string,refs:string[]){const s=new Set<string>();for(const x of refs){ident(field,x);if(s.has(x))throw new Error(`duplicate ${field} reference "${x}"`);s.add(x);}}
-function evaluate(env:AnyObj,p:AnyObj,b:string,report:any,order:number[]):any {
+function evaluate(env:Envelope,_p:Packet,_b:string,report:VerifyReport,order:number[]):EvalResult {
   const current=new Map<string,boolean>(); for(const r of report.results){const old=current.get(r.evidence_id);current.set(r.evidence_id,r.status==="verified"&&(old===undefined||old));}
-  const statuses=new Map<string,string>(), results:any[]=[]; let ok=true;
-  for(const i of order){const n=env.nodes[i];let status="evidence_current",reason="";for(const d of n.depends_on)if(statuses.get(d)!=="evidence_current"){status="blocked";reason=`dependency "${d}" is not evidence_current`;break;}if(status==="evidence_current")for(const id of n.evidence_ids)if(!current.get(id)){status="failed";reason=`evidence "${id}" is missing or not verified`;break;}statuses.set(n.node_id,status);const r:any={node_id:n.node_id,status};if(reason)r.reason=reason;results.push(r);if(status!=="evidence_current")ok=false;}
+  const statuses=new Map<string,string>(), results:NodeResult[]=[]; let ok=true;
+  for(const i of order){const n=env.nodes[i];let status="evidence_current",reason="";for(const d of n.depends_on)if(statuses.get(d)!=="evidence_current"){status="blocked";reason=`dependency "${d}" is not evidence_current`;break;}if(status==="evidence_current")for(const id of n.evidence_ids)if(!current.get(id)){status="failed";reason=`evidence "${id}" is missing or not verified`;break;}statuses.set(n.node_id,status);const r:NodeResult={node_id:n.node_id,status};if(reason)r.reason=reason;results.push(r);if(status!=="evidence_current")ok=false;}
   return {ok,results};
 }
 
@@ -750,7 +837,7 @@ function rejectSymlinkAncestors(pth:string):void{
     current=path.join(current,part);
     let st:fs.Stats;
     try{st=fs.lstatSync(current);}
-    catch(e:any){ if(e&&e.code==="ENOENT") continue; throw new Error(`inspect ledger path ancestor "${current}": ${e&&e.message||e}`); }
+    catch(e:unknown){ if(errCode(e)==="ENOENT") continue; throw new Error(`inspect ledger path ancestor "${current}": ${errMsg(e)||String(e)}`); }
     if(st.isSymbolicLink()){
       if(permittedSystemSymlink(current)) continue;
       throw new Error(`ledger path "${absolute}" has symlink ancestor "${current}"`);
@@ -759,32 +846,32 @@ function rejectSymlinkAncestors(pth:string):void{
 }
 // hashRecord hashes exactly what Go's json.Marshal emits for a ledger Record:
 // struct field order, record_hash blanked, and the omitempty reason omitted.
-function ledgerRecordCanonical(r:any):any{
+function ledgerRecordCanonical(r:LedgerRecord):UnknownObj{
   const results=Array.isArray(r.node_results)?r.node_results:[];
-  return {schema_version:r.schema_version,seq:r.seq,prev_record_hash:r.prev_record_hash,record_hash:"",envelope_sha256:r.envelope_sha256,packet_binding_sha256:r.packet_binding_sha256,ownscout_version:r.ownscout_version,node_results:results.map((n:any)=>({node_id:n.node_id,status:n.status,...(n.reason?{reason:n.reason}:{})}))};
+  return {schema_version:r.schema_version,seq:r.seq,prev_record_hash:r.prev_record_hash,record_hash:"",envelope_sha256:r.envelope_sha256,packet_binding_sha256:r.packet_binding_sha256,ownscout_version:r.ownscout_version,node_results:results.map((n:NodeResult)=>({node_id:n.node_id,status:n.status,...(n.reason?{reason:n.reason}:{})}))};
 }
-function hashRecord(r:any):string{return sha256(goJson(ledgerRecordCanonical(r)));}
+function hashRecord(r:LedgerRecord):string{return sha256(goJson(ledgerRecordCanonical(r)));}
 // ledgerOpen mirrors ledger.Open: one descriptor opened O_RDWR|O_CREAT|
 // O_APPEND|O_NOFOLLOW is held for the store's lifetime, and the opened file is
 // re-validated against the pre-open lstat, its parent directory, the resolved
 // path and a link count of 1. Only the advisory flock is missing — node's
 // standard library has no file-locking primitive (see DIVERGENCES.md).
-function ledgerOpen(ledger:string,repo:string):{path:string;fd:number;list:any[]} {
+function ledgerOpen(ledger:string,repo:string):LedgerStore {
   const p=safeLedgerPath(ledger,repo);
   rejectSymlinkAncestors(p);
   let expected:fs.Stats|undefined;
-  try{expected=fs.lstatSync(p);}catch(e:any){if(!(e&&e.code==="ENOENT"))throw new Error(`inspect ledger "${p}": ${e&&e.message||e}`);}
+  try{expected=fs.lstatSync(p);}catch(e:unknown){if(errCode(e)!=="ENOENT")throw new Error(`inspect ledger "${p}": ${errMsg(e)||String(e)}`);}
   if(expected&&expected.isSymbolicLink())throw new Error(`ledger path "${p}" is a symlink`);
   const parent=path.dirname(p);
   let resolved:string;
-  try{resolved=path.join(fs.realpathSync(parent),path.basename(p));}catch(e:any){throw new Error(`resolve ledger path "${p}": ${e&&e.message||e}`);}
+  try{resolved=path.join(fs.realpathSync(parent),path.basename(p));}catch(e:unknown){throw new Error(`resolve ledger path "${p}": ${errMsg(e)||String(e)}`);}
   const rr=repoRoot(repo), rel2=path.relative(rr,resolved);
   if(rel2==="."||(rel2!==".."&&!rel2.startsWith(".."+path.sep)))throw new Error(`ledger path "${resolved}" is inside repository "${rr}"`);
   let expectedParent:fs.Stats;
-  try{expectedParent=fs.statSync(parent);}catch(e:any){throw new Error(`open ledger parent "${parent}": ${e&&e.message||e}`);}
+  try{expectedParent=fs.statSync(parent);}catch(e:unknown){throw new Error(`open ledger parent "${parent}": ${errMsg(e)||String(e)}`);}
   let fd:number;
   try{fd=fs.openSync(p,fs.constants.O_RDWR|fs.constants.O_CREAT|fs.constants.O_APPEND|(fs.constants.O_NOFOLLOW||0),0o600);}
-  catch(e:any){throw new Error(`open ledger "${p}": ${e&&e.message||e}`);}
+  catch(e:unknown){throw new Error(`open ledger "${p}": ${errMsg(e)||String(e)}`);}
   try{
     rejectSymlinkAncestors(p);
     const now=fs.lstatSync(p);
@@ -798,7 +885,7 @@ function ledgerOpen(ledger:string,repo:string):{path:string;fd:number;list:any[]
     if(parentNow.dev!==expectedParent.dev||parentNow.ino!==expectedParent.ino)throw new Error(`ledger parent "${parent}" changed while opening`);
     if(opened.nlink!==1)throw new Error(`ledger "${p}" must have link count 1`);
     let resolvedNow:string;
-    try{resolvedNow=path.join(fs.realpathSync(parent),path.basename(p));}catch(e:any){throw new Error(`resolve ledger path "${p}": ${e&&e.message||e}`);}
+    try{resolvedNow=path.join(fs.realpathSync(parent),path.basename(p));}catch(e:unknown){throw new Error(`resolve ledger path "${p}": ${errMsg(e)||String(e)}`);}
     if(resolvedNow!==resolved)throw new Error(`ledger path "${p}" changed while opening`);
     const rel3=path.relative(rr,resolvedNow);
     if(rel3==="."||(rel3!==".."&&!rel3.startsWith(".."+path.sep)))throw new Error(`ledger path "${resolvedNow}" is inside repository "${rr}"`);
@@ -807,10 +894,10 @@ function ledgerOpen(ledger:string,repo:string):{path:string;fd:number;list:any[]
     return {path:p,fd,list:validateLedger(data).list};
   }catch(e){try{fs.closeSync(fd);}catch{}throw e;}
 }
-function appendLedger(l:any,b:string,envHash:string,results:any[]):void {
+function appendLedger(l:LedgerStore,b:string,envHash:string,results:NodeResult[]):void {
   if(!results.length)throw new Error("node_results must be non-empty");
   const prev=l.list.length?l.list[l.list.length-1].record_hash:zero;
-  const rec:any={schema_version:"ownscout-ledger-v1",seq:l.list.length+1,prev_record_hash:prev,record_hash:zero,envelope_sha256:envHash,packet_binding_sha256:b,ownscout_version:VERSION,node_results:results};
+  const rec:LedgerRecord={schema_version:"ownscout-ledger-v1",seq:l.list.length+1,prev_record_hash:prev,record_hash:zero,envelope_sha256:envHash,packet_binding_sha256:b,ownscout_version:VERSION,node_results:results};
   rec.record_hash=hashRecord(rec);const json=goJson(rec);
   if(Buffer.byteLength(json)>64<<10)throw new Error("record exceeds 65536 bytes");
   const line=json+"\n",lineLen=Buffer.byteLength(line),size=fs.fstatSync(l.fd).size;
@@ -1048,30 +1135,30 @@ class GoDec {
 function goValidateObject(data:Buffer):void{
   const dec=new GoDec(data);
   let first;
-  try{first=dec.token();}catch(e:any){throw new Error(`malformed JSON: ${e.message}`);}
+  try{first=dec.token();}catch(e:unknown){throw new Error(`malformed JSON: ${errMsg(e)}`);}
   if(!(first.kind==="delim"&&first.delim===0x7b)) throw new Error("record must be a JSON object");
-  try{dec.consumeObject(RECORD_FIELDS);}catch(e:any){throw new Error(`malformed JSON: ${e.message}`);}
+  try{dec.consumeObject(RECORD_FIELDS);}catch(e:unknown){throw new Error(`malformed JSON: ${errMsg(e)}`);}
   dec.skipWs();
   if(dec.pos<dec.data.length){
-    try{dec.token();}catch(e:any){throw new Error(`trailing data: ${e.message}`);}
+    try{dec.token();}catch(e:unknown){throw new Error(`trailing data: ${errMsg(e)}`);}
     throw new Error("trailing data");
   }
 }
 // ledgerParseValue reparses an already-validated record, keeping number
 // literals verbatim so the typed errors can name them.
-function ledgerParseValue(text:string):any{
+function ledgerParseValue(text:string):LedgerJsonValue{
   let i=0;
   const ws=()=>{while(i<text.length&&isJSONSpace(text.charCodeAt(i)))i++;};
   const str=():string=>{
     const start=i; i++;
     while(i<text.length){ const c=text[i++]; if(c==='"') break; if(c==="\\"){ if(text[i]==="u") i+=5; else i++; } }
-    return JSON.parse(text.slice(start,i));
+    return JSON.parse(text.slice(start,i)) as string;
   };
-  const val=():any=>{
+  const val=():LedgerJsonValue=>{
     ws();
     const c=text[i];
-    if(c==="{"){ i++; const o:AnyObj={}; ws(); if(text[i]==="}"){i++;return o;} for(;;){ ws(); const k=str(); ws(); i++; const v=val(); o[k]=v; ws(); if(text[i]===","){i++;continue;} i++; return o; } }
-    if(c==="["){ i++; const a:any[]=[]; ws(); if(text[i]==="]"){i++;return a;} for(;;){ a.push(val()); ws(); if(text[i]===","){i++;continue;} i++; return a; } }
+    if(c==="{"){ i++; const o:{[key:string]:LedgerJsonValue}={}; ws(); if(text[i]==="}"){i++;return o;} for(;;){ ws(); const k=str(); ws(); i++; const v=val(); o[k]=v; ws(); if(text[i]===","){i++;continue;} i++; return o; } }
+    if(c==="["){ i++; const a:LedgerJsonValue[]=[]; ws(); if(text[i]==="]"){i++;return a;} for(;;){ a.push(val()); ws(); if(text[i]===","){i++;continue;} i++; return a; } }
     if(c==='"') return str();
     if(c==="t"){ i+=4; return true; }
     if(c==="f"){ i+=5; return false; }
@@ -1081,24 +1168,25 @@ function ledgerParseValue(text:string):any{
   };
   return val();
 }
-function ledgerKind(v:any):string{
+function ledgerKind(v:unknown):string{
   if(v===null||v===undefined) return "null";
   if(typeof v==="boolean") return "bool";
   if(typeof v==="string") return "string";
   if(Array.isArray(v)) return "array";
-  if(v.__num!==undefined) return "number";
+  if(isLedgerNum(v)) return "number";
   return "object";
 }
-function ledgerStringField(v:any,path:string):string{
+function ledgerStringField(v:unknown,path:string):string{
   if(v===undefined||v===null) return "";
   if(typeof v==="string") return v;
   throw new Error(`malformed record: json: cannot unmarshal ${ledgerKind(v)} into Go struct field ${path} of type string`);
 }
-function buildLedgerRecord(v:any):any{
+function buildLedgerRecord(raw:unknown):LedgerRecord{
+  const v = isObject(raw) ? raw : {};
   let seq=0;
   const seqv=v.seq;
   if(seqv!==undefined&&seqv!==null){
-    if(seqv.__num!==undefined){
+    if(isLedgerNum(seqv)){
       const lit=seqv.__num;
       let ok=/^\d+$/.test(lit);
       if(ok){ try{ if(BigInt(lit)>18446744073709551615n) ok=false; }catch{ ok=false; } }
@@ -1108,22 +1196,23 @@ function buildLedgerRecord(v:any):any{
       throw new Error(`malformed record: json: cannot unmarshal ${ledgerKind(seqv)} into Go struct field Record.seq of type uint64`);
     }
   }
-  const results:any[]=[];
+  const results:NodeResult[]=[];
   const nrv=v.node_results;
-  if(nrv!==undefined&&nrv!==null){
+  if(Array.isArray(nrv)){
     for(let idx=0;idx<nrv.length;idx++){
       const item=nrv[idx];
-      if(item===null||typeof item!=="object"||Array.isArray(item)||item.__num!==undefined) throw new Error(`malformed record: json: cannot unmarshal ${ledgerKind(item)} into Go value of type ledger.NodeResult`);
-      results.push({node_id:ledgerStringField(item.node_id,`Record.node_results.${idx}.node_id`),status:ledgerStringField(item.status,`Record.node_results.${idx}.status`),reason:ledgerStringField(item.reason,`Record.node_results.${idx}.reason`)});
+      if(item===null||typeof item!=="object"||Array.isArray(item)||isLedgerNum(item)) throw new Error(`malformed record: json: cannot unmarshal ${ledgerKind(item)} into Go value of type ledger.NodeResult`);
+      const obj=item as Record<string,unknown>;
+      results.push({node_id:ledgerStringField(obj.node_id,`Record.node_results.${idx}.node_id`),status:ledgerStringField(obj.status,`Record.node_results.${idx}.status`),reason:ledgerStringField(obj.reason,`Record.node_results.${idx}.reason`)});
     }
   }
   return {schema_version:ledgerStringField(v.schema_version,"Record.schema_version"),seq,prev_record_hash:ledgerStringField(v.prev_record_hash,"Record.prev_record_hash"),record_hash:ledgerStringField(v.record_hash,"Record.record_hash"),envelope_sha256:ledgerStringField(v.envelope_sha256,"Record.envelope_sha256"),packet_binding_sha256:ledgerStringField(v.packet_binding_sha256,"Record.packet_binding_sha256"),ownscout_version:ledgerStringField(v.ownscout_version,"Record.ownscout_version"),node_results:results};
 }
-function decodeLedgerRecord(data:Buffer):any{
+function decodeLedgerRecord(data:Buffer):LedgerRecord{
   goValidateObject(data);
   return buildLedgerRecord(ledgerParseValue(goDecodeUtf8(data)));
 }
-function validateLedgerIdentifier(value:any):void{
+function validateLedgerIdentifier(value:unknown):void{
   if(typeof value!=="string"||value.length<1||value.length>128) throw new Error("must contain 1-128 ASCII identifier characters");
   for(let i=0;i<value.length;i++){
     const c=value.charCodeAt(i);
@@ -1132,16 +1221,16 @@ function validateLedgerIdentifier(value:any):void{
     if(!alnum&&c!==0x2e&&c!==0x5f&&c!==0x2d&&c!==0x3a)throw new Error("contains an invalid character");
   }
 }
-function validateLedgerSHA256(field:string,value:any):void{
+function validateLedgerSHA256(field:string,value:unknown):void{
   if(typeof value!=="string"||!/^[0-9a-f]{64}$/.test(value)) throw new Error(`${field} must be exactly 64 lowercase hexadecimal characters`);
 }
-function containsNUL(value:any):boolean{return typeof value==="string"&&value.indexOf("\u0000")>=0;}
-function validateLedgerNodeResult(r:any):void{
-  try{validateLedgerIdentifier(r&&r.node_id);}catch(e:any){throw new Error(`node_id: ${e.message}`);}
-  if(!["evidence_current","failed","blocked"].includes(r&&r.status)) throw new Error(`status ${goQuote(r&&r.status)} is invalid`);
-  if(containsNUL(r&&r.node_id)||containsNUL(r&&r.status)||containsNUL(r&&r.reason)) throw new Error("contains a NUL byte");
+function containsNUL(value:unknown):boolean{return typeof value==="string"&&value.indexOf("\u0000")>=0;}
+function validateLedgerNodeResult(r:NodeResult|null|undefined):void{
+  try{validateLedgerIdentifier(r&&r.node_id);}catch(e:unknown){throw new Error(`node_id: ${errMsg(e)}`);}
+  if(!r||!["evidence_current","failed","blocked"].includes(r.status)) throw new Error(`status ${goQuote(r?r.status:"")} is invalid`);
+  if(containsNUL(r.node_id)||containsNUL(r.status)||containsNUL(r.reason)) throw new Error("contains a NUL byte");
 }
-function validateLedgerRecord(r:any,expectedSeq:number,expectedPrev:string):void{
+function validateLedgerRecord(r:LedgerRecord,expectedSeq:number,expectedPrev:string):void{
   if(r.schema_version!=="ownscout-ledger-v1") throw new Error('schema_version must be "ownscout-ledger-v1"');
   if(r.seq!==expectedSeq) throw new Error(`seq ${r.seq} does not follow expected sequence ${expectedSeq}`);
   if(r.prev_record_hash!==expectedPrev) throw new Error("prev_record_hash does not match hash chain");
@@ -1156,7 +1245,7 @@ function validateLedgerRecord(r:any,expectedSeq:number,expectedPrev:string):void
   if(containsNUL(r.schema_version)||containsNUL(r.prev_record_hash)||containsNUL(r.record_hash)||containsNUL(r.envelope_sha256)||containsNUL(r.packet_binding_sha256)||containsNUL(r.ownscout_version)) throw new Error("record contains a NUL byte");
   const seen=new Set<string>();
   for(let i=0;i<results.length;i++){
-    try{validateLedgerNodeResult(results[i]);}catch(e:any){throw new Error(`node_results[${i}]: ${e.message}`);}
+    try{validateLedgerNodeResult(results[i]);}catch(e:unknown){throw new Error(`node_results[${i}]: ${errMsg(e)}`);}
     const id=results[i].node_id;
     if(seen.has(id)) throw new Error(`duplicate node_id ${goQuote(id)}`);
     seen.add(id);
@@ -1174,9 +1263,9 @@ function goTrimSpaceBytes(buf:Buffer):Buffer{
   while(i<buf.length){ const d=goDecodeRune(buf,i); const sz=d.size||1; if(!isGoSpaceRune(d.r)) lastEnd=i+sz; i+=sz; }
   return buf.subarray(start,lastEnd);
 }
-function validateLedger(data:Buffer):{list:any[];tip:string}{
+function validateLedger(data:Buffer):{list:LedgerRecord[];tip:string}{
   if(data.length&&data[data.length-1]!==0x0a) throw new LedgerValidationError("nonempty ledger must end with LF");
-  const list:any[]=[];
+  const list:LedgerRecord[]=[];
   let start=0;
   while(start<data.length){
     let end=data.indexOf(0x0a,start);
@@ -1185,33 +1274,34 @@ function validateLedger(data:Buffer):{list:any[];tip:string}{
     if(line.length&&line[line.length-1]===0x0d) line=line.subarray(0,line.length-1);
     const trimmed=goTrimSpaceBytes(line);
     if(trimmed.length===0) throw new LedgerValidationError("empty or blank line");
-    let record:any;
-    try{record=decodeLedgerRecord(trimmed);}catch(e:any){throw new LedgerValidationError(`line ${list.length+1}: ${e.message}`);}
+    let record:LedgerRecord;
+    try{record=decodeLedgerRecord(trimmed);}catch(e:unknown){throw new LedgerValidationError(`line ${list.length+1}: ${errMsg(e)}`);}
     const expectedSeq=list.length+1, expectedPrev=list.length?list[list.length-1].record_hash:zero;
-    try{validateLedgerRecord(record,expectedSeq,expectedPrev);}catch(e:any){throw new LedgerValidationError(`line ${list.length+1}: ${e.message}`);}
+    try{validateLedgerRecord(record,expectedSeq,expectedPrev);}catch(e:unknown){throw new LedgerValidationError(`line ${list.length+1}: ${errMsg(e)}`);}
     if(record.record_hash!==hashRecord(record)) throw new LedgerValidationError(`line ${list.length+1}: record_hash does not match canonical record`);
     list.push(record);
     start=end+1;
   }
   return {list,tip:list.length?list[list.length-1].record_hash:""};
 }
-function ledgerVerify(pth:string):{list:any[];tip:string}{
+function ledgerVerify(pth:string):{list:LedgerRecord[];tip:string}{
   const ledgerPath=path.resolve(pth);
   let st:fs.Stats;
   try{st=fs.lstatSync(ledgerPath);}
-  catch(e:any){
-    const reason=e&&e.code==="ENOENT"?"no such file or directory":e&&e.code==="EACCES"?"permission denied":String(e&&e.message||e);
+  catch(e:unknown){
+    const code=errCode(e);
+    const reason=code==="ENOENT"?"no such file or directory":code==="EACCES"?"permission denied":errMsg(e);
     throw new Error(`read ledger "${ledgerPath}": lstat ${ledgerPath}: ${reason}`);
   }
   if(!st.isFile()) throw new Error(`read ledger "${ledgerPath}": not a regular file`);
   let data:Buffer;
-  try{data=fs.readFileSync(ledgerPath);}catch(e:any){
-    const reason=e&&e.code==="ENOENT"?"no such file or directory":String(e&&e.message||e);
+  try{data=fs.readFileSync(ledgerPath);}catch(e:unknown){
+    const reason=errCode(e)==="ENOENT"?"no such file or directory":errMsg(e);
     throw new Error(`read ledger "${ledgerPath}": ${reason}`);
   }
   if(data.length>MAX_LEDGER) throw new Error(`read ledger "${ledgerPath}": ledger exceeds ${MAX_LEDGER} bytes`);
   try{return validateLedger(data);}
-  catch(e:any){
+  catch(e:unknown){
     if(e instanceof LedgerValidationError) throw new LedgerValidationError(`validate ledger "${ledgerPath}": ${e.message}`);
     throw e;
   }
@@ -1223,20 +1313,21 @@ function ledgerRotate(pth:string):{records:number;tip:string;archive:string}{
   rejectSymlinkAncestors(ledgerPath);
   let st:fs.Stats;
   try{st=fs.lstatSync(ledgerPath);}
-  catch(e:any){
-    const reason=e&&e.code==="ENOENT"?"no such file or directory":e&&e.code==="EACCES"?"permission denied":String(e&&e.message||e);
+  catch(e:unknown){
+    const code=errCode(e);
+    const reason=code==="ENOENT"?"no such file or directory":code==="EACCES"?"permission denied":errMsg(e);
     throw new Error(`read ledger "${ledgerPath}": lstat ${ledgerPath}: ${reason}`);
   }
   if(!st.isFile()) throw new Error(`read ledger "${ledgerPath}": not a regular file`);
   let data:Buffer;
-  try{data=fs.readFileSync(ledgerPath);}catch(e:any){
-    const reason=e&&e.code==="ENOENT"?"no such file or directory":String(e&&e.message||e);
+  try{data=fs.readFileSync(ledgerPath);}catch(e:unknown){
+    const reason=errCode(e)==="ENOENT"?"no such file or directory":errMsg(e);
     throw new Error(`read ledger "${ledgerPath}": ${reason}`);
   }
   if(data.length>MAX_LEDGER) throw new Error(`read ledger "${ledgerPath}": ledger exceeds ${MAX_LEDGER} bytes`);
-  let result:{list:any[];tip:string};
+  let result:{list:LedgerRecord[];tip:string};
   try{result=validateLedger(data);}
-  catch(e:any){
+  catch(e:unknown){
     if(e instanceof LedgerValidationError) throw new LedgerValidationError(`validate ledger "${ledgerPath}": ${e.message}`);
     throw e;
   }
@@ -1244,59 +1335,60 @@ function ledgerRotate(pth:string):{records:number;tip:string;archive:string}{
   const archivePath=`${ledgerPath}.${result.tip.slice(0,8)}`;
   let exists=false;
   try{fs.lstatSync(archivePath);exists=true;}
-  catch(e:any){ if(!(e&&e.code==="ENOENT")) throw new Error(`inspect archive "${archivePath}": ${e&&e.message||e}`); }
+  catch(e:unknown){ if(errCode(e)!=="ENOENT") throw new Error(`inspect archive "${archivePath}": ${errMsg(e)||String(e)}`); }
   if(exists) throw new Error(`archive "${archivePath}" already exists`);
-  try{fs.renameSync(ledgerPath,archivePath);}catch(e:any){throw new Error(`rename ledger "${ledgerPath}": ${e&&e.message||e}`);}
+  try{fs.renameSync(ledgerPath,archivePath);}catch(e:unknown){throw new Error(`rename ledger "${ledgerPath}": ${errMsg(e)||String(e)}`);}
   return {records:result.list.length,tip:result.tip,archive:archivePath};
 }
 // readBounded mirrors cli.readBounded's messages for a named input kind.
 function readBounded(pth:string,kind="packet"):Buffer{
   let data:Buffer;
   try{data=fs.readFileSync(pth);}
-  catch(e:any){
-    if(e&&e.code==="ENOENT") throw new Error(`${kind} file "${pth}" does not exist`);
-    if(e&&e.code==="EISDIR") throw new Error(`read ${kind} "${pth}": read ${pth}: is a directory`);
-    throw new Error(`open ${kind} "${pth}": ${e&&e.message||e}`);
+  catch(e:unknown){
+    const code=errCode(e);
+    if(code==="ENOENT") throw new Error(`${kind} file "${pth}" does not exist`);
+    if(code==="EISDIR") throw new Error(`read ${kind} "${pth}": read ${pth}: is a directory`);
+    throw new Error(`open ${kind} "${pth}": ${errMsg(e)||String(e)}`);
   }
   if(data.length>MAX_INPUT) throw new Error(`${kind} exceeds ${MAX_INPUT} byte input limit`);
   return data;
 }
-function evidenceIssues(r:any):string[]{
-  return r.results.filter((x:any)=>x.status!=="verified").map((x:any)=>`evidence "${x.evidence_id}" ("${x.path}"): ${x.message||"status: "+x.status}`);
+function evidenceIssues(r:VerifyReport):string[]{
+  return r.results.filter((x:Verification)=>x.status!=="verified").map((x:Verification)=>`evidence "${x.evidence_id}" ("${x.path}"): ${x.message||"status: "+x.status}`);
 }
-function ledgerCmd(a:string[],out:any):number{
+function ledgerCmd(a:string[],out:NodeJS.WritableStream):number{
   if(!a.length)return failure(out,"a ledger subcommand is required","ownscout ledger --help");
   if(a[0]==="rotate")return ledgerRotateCmd(a.slice(1),out);
   if(a[0]!=="verify")return failure(out,`unknown ledger subcommand '${a[0]}'`,"ownscout ledger --help",a.includes("--json"));
   const q=parseFlags(a.slice(1),new Set(["--ledger"]));if(q.err)return failure(out,q.err,"ownscout ledger verify --help",q.j);
   if(!q.f["--ledger"])return failure(out,"missing required --ledger value","ownscout ledger verify --help",q.j);
-  let s:any;
+  let s:{list:LedgerRecord[];tip:string};
   try{s=ledgerVerify(q.f["--ledger"]);}
-  catch(e:any){
+  catch(e:unknown){
     if(e instanceof LedgerValidationError)return emit(out,q.j,{command:"ledger verify",ok:false,summary:"ledger verification failed",details:[e.message],next_action:"Repair the ledger, then run ledger verification again."},1);
-    return emit(out,q.j,{command:"ledger verify",ok:false,summary:"ledger could not be read",details:[e.message],next_action:"Provide a readable ledger file with --ledger <file>."},2);
+    return emit(out,q.j,{command:"ledger verify",ok:false,summary:"ledger could not be read",details:[errMsg(e)],next_action:"Provide a readable ledger file with --ledger <file>."},2);
   }
   const tip=s.tip||"none";
   return emit(out,q.j,{command:"ledger verify",ok:true,summary:"ledger is intact",details:[`${s.list.length} record(s), tip ${tip}`],next_action:"The ledger chain is intact."},0);
 }
-function ledgerRotateCmd(a:string[],out:any):number{
+function ledgerRotateCmd(a:string[],out:NodeJS.WritableStream):number{
   const q=parseFlags(a,new Set(["--ledger"]));if(q.err)return failure(out,q.err,"ownscout ledger rotate --help",q.j);
   if(!q.f["--ledger"])return failure(out,"missing required --ledger value","ownscout ledger rotate --help",q.j);
-  let r:any;
+  let r:{records:number;tip:string;archive:string};
   try{r=ledgerRotate(q.f["--ledger"]);}
-  catch(e:any){
+  catch(e:unknown){
     if(e instanceof LedgerValidationError)return emit(out,q.j,{command:"ledger rotate",ok:false,summary:"ledger verification failed",details:[e.message],next_action:"Repair the ledger before rotating; a broken chain keeps its live name."},1);
-    return emit(out,q.j,{command:"ledger rotate",ok:false,summary:"ledger could not be rotated",details:[e.message],next_action:"Provide a readable, non-empty ledger file with --ledger <file>."},2);
+    return emit(out,q.j,{command:"ledger rotate",ok:false,summary:"ledger could not be rotated",details:[errMsg(e)],next_action:"Provide a readable, non-empty ledger file with --ledger <file>."},2);
   }
   return emit(out,q.j,{command:"ledger rotate",ok:true,summary:"ledger rotated",details:[`${r.records} record(s), tip ${r.tip}`,"archived to "+r.archive],next_action:"The next node verify starts a fresh chain; audit the archive with ownscout ledger verify."},0);
 }
-function nodeBindCmd(a:string[],out:any):number{
+function nodeBindCmd(a:string[],out:NodeJS.WritableStream):number{
   const q=parseFlags(a,new Set(["--packet"]));
   if(q.err)return failure(out,q.err,"ownscout node bind --help",q.j);
   if(!q.f["--packet"])return failure(out,"missing required --packet value","ownscout node bind --help",q.j);
   let data:Buffer;
   try{data=readBounded(q.f["--packet"]);}
-  catch(e:any){return emit(out,q.j,{command:"node bind",ok:false,summary:"packet could not be loaded",details:[e.message],next_action:"Provide a readable packet file with --packet <file>."},2);}
+  catch(e:unknown){return emit(out,q.j,{command:"node bind",ok:false,summary:"packet could not be loaded",details:[errMsg(e)],next_action:"Provide a readable packet file with --packet <file>."},2);}
   const d=decodePacketValid(data);
   if(d.violations.length){
     if(d.violations.length===1&&d.violations[0].rule==="packet_decode")return emit(out,q.j,{command:"node bind",ok:false,summary:"packet could not be decoded",details:["strict packet decoding failed"],next_action:"Provide one valid packet-v1 JSON object with --packet <file>."},2);
@@ -1307,10 +1399,10 @@ function nodeBindCmd(a:string[],out:any):number{
 
 type Result={command:string;ok:boolean;summary:string;details:string[];next_action:string};
 function emit(out:NodeJS.WritableStream,json:boolean,d:Result,code:number):number{if(json)out.write(goJson(d)+"\n");else{out.write(`${d.ok?"OK":"ERROR"}: ${d.summary}\n`);for(const x of d.details)out.write(`  - ${x}\n`);out.write(`Next action: ${d.next_action}\n`);}return code;}
-function failure(out:any,msg:string,next:string,json=false){return json?emit(out,true,{command:"usage",ok:false,summary:msg,details:["usage: "+next],next_action:"Run '"+next+"'."},2):(out.write(`error: ${msg}\nNext action: run '${next}'.\n`),2);}
+function failure(out:NodeJS.WritableStream,msg:string,next:string,json=false){return json?emit(out,true,{command:"usage",ok:false,summary:msg,details:["usage: "+next],next_action:"Run '"+next+"'."},2):(out.write(`error: ${msg}\nNext action: run '${next}'.\n`),2);}
 function hasHelp(a:string[]){return a.includes("--help")||a.includes("-h");}
-function parseFlags(a:string[],allowed:Set<string>,switches:Set<string>=new Set()):{f:AnyObj;j:boolean;err?:string}{const f:any={},j=a.includes("--json");for(let i=0;i<a.length;i++){const x=a[i];if(x==="--json")continue;if(switches.has(x)){f[x]="true";continue;}if(!allowed.has(x))return{f,j,err:`unknown flag or argument '${x}'`};if(i+1>=a.length||a[i+1].startsWith("-"))return{f,j,err:`${x} requires a value`};f[x]=a[++i];}return{f,j};}
-function help(a:string[],out:any){
+function parseFlags(a:string[],allowed:Set<string>,switches:Set<string>=new Set()):{f:Record<string,string>;j:boolean;err?:string}{const f:Record<string,string>={},j=a.includes("--json");for(let i=0;i<a.length;i++){const x=a[i];if(x==="--json")continue;if(switches.has(x)){f[x]="true";continue;}if(!allowed.has(x))return{f,j,err:`unknown flag or argument '${x}'`};if(i+1>=a.length||a[i+1].startsWith("-"))return{f,j,err:`${x} requires a value`};f[x]=a[++i];}return{f,j};}
+function help(a:string[],out:NodeJS.WritableStream){
   let t=rootUsage;
   if(a[0]==="doctor")t="Usage: ownscout doctor\n\nChecks that the local CLI is ready.\n\nNext action: run this command without additional arguments.";
   else if(a[0]==="version")t="Usage: ownscout version\n\nPrints the OwnScout version.";
@@ -1327,7 +1419,7 @@ function help(a:string[],out:any){
   out.write(t+"\n");return 0;
 }
 
-function run(args:string[],out:any):number {
+function run(args:string[],out:NodeJS.WritableStream):number {
   if(!args.length){out.write("error: a command is required\n\n"+rootUsage+"\n\nNext action: run 'ownscout --help'.\n");return 2;}
   if(hasHelp(args))return help(args,out);
   if(args[0]==="doctor"){if(args.length!==1)return failure(out,"doctor does not accept arguments","ownscout doctor --help");out.write("OwnScout doctor: ok\n\nChecks:\n  ✓ CLI is available\n  ✓ local-only mode\n  ✓ repository mutation disabled\n\nNext action: run a contract validation or evidence verification.\n");return 0;}
@@ -1338,49 +1430,50 @@ function run(args:string[],out:any):number {
   if(args[0]==="node")return nodeCmd(args.slice(1),out);
   return failure(out,`unknown command '${args[0]}'`,"ownscout --help");
 }
-function contractCmd(a:string[],out:any):number{
+function contractCmd(a:string[],out:NodeJS.WritableStream):number{
   if(!a.length)return failure(out,"a contract subcommand is required","ownscout contract --help");
   if(a[0]!=="validate")return failure(out,`unknown contract subcommand '${a[0]}'`,"ownscout contract --help",a.includes("--json"));
   const q=parseFlags(a.slice(1),new Set(["--packet"]));if(q.err)return failure(out,q.err,"ownscout contract validate --help",q.j);if(!q.f["--packet"])return failure(out,"missing required --packet <file>","ownscout contract validate --help",q.j);
-  let d:any;try{d=loadPacket(q.f["--packet"]);}catch(e:any){return emit(out,q.j,{command:"contract validate",ok:false,summary:"packet could not be loaded",details:[e.message],next_action:"Provide a readable JSON packet with --packet <file>."},2);}
+  let d:{packet:Packet;violations:Violation[]};try{d=loadPacket(q.f["--packet"]);}catch(e:unknown){return emit(out,q.j,{command:"contract validate",ok:false,summary:"packet could not be loaded",details:[errMsg(e)],next_action:"Provide a readable JSON packet with --packet <file>."},2);}
   if(isDecodeFailure(d.violations))return emit(out,q.j,{command:"contract validate",ok:false,summary:"packet could not be decoded",details:["strict packet decoding failed"],next_action:"Provide one valid packet-v1 JSON object with --packet <file>."},2);
   if(d.violations.length)return emit(out,q.j,{command:"contract validate",ok:false,summary:`packet is invalid (${d.violations.length} violation(s))`,details:details(d.violations),next_action:"Fix the listed packet fields, then run contract validation again."},1);
-  const p:any=d.packet;
-  return emit(out,q.j,{command:"contract validate",ok:true,summary:"packet is valid",details:["outcome: "+p.outcome,"default action: "+actions[p.outcome]],next_action:"Run evidence verification before consuming this packet."},0);
+  const p=d.packet;
+  const outcome=p.outcome??"";
+  return emit(out,q.j,{command:"contract validate",ok:true,summary:"packet is valid",details:["outcome: "+outcome,"default action: "+actions[outcome]],next_action:"Run evidence verification before consuming this packet."},0);
 }
-function evidenceCmd(a:string[],out:any):number{
+function evidenceCmd(a:string[],out:NodeJS.WritableStream):number{
   if(!a.length)return failure(out,"an evidence subcommand is required","ownscout evidence --help");
   if(a[0]!=="verify")return failure(out,`unknown evidence subcommand '${a[0]}'`,"ownscout evidence --help",a.includes("--json"));
   const q=parseFlags(a.slice(1),new Set(["--repo","--packet"]),new Set(["--relocate"]));if(q.err)return failure(out,q.err,"ownscout evidence verify --help",q.j);if(!q.f["--repo"]||!q.f["--packet"])return failure(out,"both --repo <dir> and --packet <file> are required","ownscout evidence verify --help",q.j);
-  let d:any;try{d=loadPacket(q.f["--packet"]);}catch(e:any){return emit(out,q.j,{command:"evidence verify",ok:false,summary:"packet could not be loaded",details:[e.message],next_action:"Provide a readable JSON packet with --packet <file>."},2);}
+  let d:{packet:Packet;violations:Violation[]};try{d=loadPacket(q.f["--packet"]);}catch(e:unknown){return emit(out,q.j,{command:"evidence verify",ok:false,summary:"packet could not be loaded",details:[errMsg(e)],next_action:"Provide a readable JSON packet with --packet <file>."},2);}
   if(isDecodeFailure(d.violations))return emit(out,q.j,{command:"evidence verify",ok:false,summary:"packet could not be decoded",details:["strict packet decoding failed"],next_action:"Provide one valid packet-v1 JSON object with --packet <file>."},2);
   if(d.violations.length)return emit(out,q.j,{command:"evidence verify",ok:false,summary:"packet is invalid",details:details(d.violations),next_action:"Fix the packet contract, then verify evidence again."},1);
-  let r:any;try{r=verifyEvidence(q.f["--repo"],d.packet,{relocate:q.f["--relocate"]==="true"});}catch(e:any){return emit(out,q.j,{command:"evidence verify",ok:false,summary:"repository could not be checked",details:[e.message],next_action:"Provide a readable repository directory with --repo <dir>."},2);}
+  let r:VerifyReport;try{r=verifyEvidence(q.f["--repo"],d.packet,{relocate:q.f["--relocate"]==="true"});}catch(e:unknown){return emit(out,q.j,{command:"evidence verify",ok:false,summary:"repository could not be checked",details:[errMsg(e)],next_action:"Provide a readable repository directory with --repo <dir>."},2);}
   const issues=evidenceIssues(r);
   if(!r.ok)return emit(out,q.j,{command:"evidence verify",ok:false,summary:`evidence verification failed (${issues.length} issue(s))`,details:issues,next_action:"Refresh or correct the listed evidence, then verify again."},1);
   return emit(out,q.j,{command:"evidence verify",ok:true,summary:"evidence verified",details:[`verified ${r.verified} evidence span(s)`],next_action:"The packet is ready for its declared default action."},0);
 }
-function nodeCmd(a:string[],out:any):number{
+function nodeCmd(a:string[],out:NodeJS.WritableStream):number{
   if(!a.length)return failure(out,"a node subcommand is required","ownscout node --help");
   if(a[0]==="bind")return nodeBindCmd(a.slice(1),out);
   if(a[0]!=="verify")return failure(out,`unknown node subcommand '${a[0]}'`,"ownscout node --help",a.includes("--json"));
   const q=parseFlags(a.slice(1),new Set(["--repo","--packet","--envelope","--ledger"]),new Set(["--relocate"]));if(q.err)return failure(out,q.err,"ownscout node verify --help",q.j);
   for(const x of ["--repo","--packet","--envelope","--ledger"])if(!q.f[x])return failure(out,`missing required ${x} value`,"ownscout node verify --help",q.j);
   const relocate=q.f["--relocate"]==="true";
-  let pd:Buffer;try{pd=readBounded(q.f["--packet"]);}catch(e:any){return emit(out,q.j,{command:"node verify",ok:false,summary:"packet could not be loaded",details:[e.message],next_action:"Provide a readable packet file with --packet <file>."},2);}
-  let ed:Buffer;try{ed=readBounded(q.f["--envelope"],"envelope");}catch(e:any){return emit(out,q.j,{command:"node verify",ok:false,summary:"envelope could not be loaded",details:[e.message],next_action:"Provide a readable envelope file with --envelope <file>."},2);}
-  let p:any,env:any,ord:number[],b:string;try{const d=decodePacketValid(pd);if(d.violations.length){if(d.violations.length===1&&d.violations[0].rule==="packet_decode")return emit(out,q.j,{command:"node verify",ok:false,summary:"packet could not be decoded",details:["strict packet decoding failed"],next_action:"Provide one valid packet-v1 JSON object with --packet <file>."},2);return emit(out,q.j,{command:"node verify",ok:false,summary:`packet contract failed (${d.violations.length} violation(s))`,details:details(d.violations),next_action:"Fix the packet contract, then run node verification again."},2);}p=d.packet;try{env=parseEnvelope(ed);}catch(e:any){throw new Error("ENVELOPE_PARSE: "+e.message);}b=binding(p);ord=validateEnvelope(env,p,b);
+  let pd:Buffer;try{pd=readBounded(q.f["--packet"]);}catch(e:unknown){return emit(out,q.j,{command:"node verify",ok:false,summary:"packet could not be loaded",details:[errMsg(e)],next_action:"Provide a readable packet file with --packet <file>."},2);}
+  let ed:Buffer;try{ed=readBounded(q.f["--envelope"],"envelope");}catch(e:unknown){return emit(out,q.j,{command:"node verify",ok:false,summary:"envelope could not be loaded",details:[errMsg(e)],next_action:"Provide a readable envelope file with --envelope <file>."},2);}
+  let p:Packet,env:Envelope,ord:number[],b:string;try{const d=decodePacketValid(pd);if(d.violations.length){if(d.violations.length===1&&d.violations[0].rule==="packet_decode")return emit(out,q.j,{command:"node verify",ok:false,summary:"packet could not be decoded",details:["strict packet decoding failed"],next_action:"Provide one valid packet-v1 JSON object with --packet <file>."},2);return emit(out,q.j,{command:"node verify",ok:false,summary:`packet contract failed (${d.violations.length} violation(s))`,details:details(d.violations),next_action:"Fix the packet contract, then run node verification again."},2);}p=d.packet;try{env=parseEnvelope(ed);}catch(e:unknown){throw new Error("ENVELOPE_PARSE: "+errMsg(e));}b=binding(p);ord=validateEnvelope(env,p,b);
     // The repository resolves before the ledger opens it, so a bad repo keeps
     // the repository label instead of surfacing as a ledger-open failure.
-    try{repoRoot(q.f["--repo"]);}catch(e:any){return emit(out,q.j,{command:"node verify",ok:false,summary:"repository could not be checked",details:[e.message],next_action:"Provide a readable repository directory with --repo <dir>."},2);}
-    let ledger:any;try{ledger=ledgerOpen(q.f["--ledger"],q.f["--repo"]);}catch(e:any){ if(e.message==="ledger exceeds 1048576 bytes")return emit(out,q.j,{command:"node verify",ok:false,summary:"ledger is full",details:[e.message],next_action:"Archive the full ledger aside (mv) and rerun to start a fresh chain; audit archives with ownscout ledger verify."},2); return emit(out,q.j,{command:"node verify",ok:false,summary:"ledger could not be opened",details:["ledger open failed"],next_action:"Provide a writable ledger path outside the repository and try again."},2); }
+    try{repoRoot(q.f["--repo"]);}catch(e:unknown){return emit(out,q.j,{command:"node verify",ok:false,summary:"repository could not be checked",details:[errMsg(e)],next_action:"Provide a readable repository directory with --repo <dir>."},2);}
+    let ledger:LedgerStore;try{ledger=ledgerOpen(q.f["--ledger"],q.f["--repo"]);}catch(e:unknown){ const msg=errMsg(e); if(msg==="ledger exceeds 1048576 bytes")return emit(out,q.j,{command:"node verify",ok:false,summary:"ledger is full",details:[msg],next_action:"Archive the full ledger aside (mv) and rerun to start a fresh chain; audit archives with ownscout ledger verify."},2); return emit(out,q.j,{command:"node verify",ok:false,summary:"ledger could not be opened",details:["ledger open failed"],next_action:"Provide a writable ledger path outside the repository and try again."},2); }
     const closeLedger=()=>{try{fs.closeSync(ledger.fd);return false;}catch{return true;}};
-    const fin=(r:any,code:number)=>{if(closeLedger())return emit(out,q.j,{command:"node verify",ok:false,summary:"ledger could not be closed",details:["ledger close failed"],next_action:"Check the ledger path and try again."},2);return emit(out,q.j,r,code);};
-    let report:any;try{report=verifyEvidence(q.f["--repo"],p,{relocate});}catch(e:any){return fin({command:"node verify",ok:false,summary:"repository could not be checked",details:[e.message],next_action:"Provide a readable repository directory with --repo <dir>."},2);}const ev=evaluate(env,p,b,report,ord);const results=ev.results.map((x:any)=>({node_id:x.node_id,status:x.status,...(x.reason?{reason:x.reason}:{})}));try{appendLedger(ledger,b,sha256(ed),results);}catch(e:any){if(e.message==="ledger exceeds 1048576 bytes")return fin({command:"node verify",ok:false,summary:"ledger is full",details:[e.message],next_action:"Archive the full ledger aside (mv) and rerun to start a fresh chain; audit archives with ownscout ledger verify."},2);return fin({command:"node verify",ok:false,summary:"ledger append failed",details:["node results could not be appended"],next_action:"Check the ledger and try again; no result was consumed."},2);}
-    let det=ev.results.map((x:any)=>`node "${x.node_id}": ${x.status}${x.reason?" ("+x.reason+")":""}`);
+    const fin=(r:Result,code:number)=>{if(closeLedger())return emit(out,q.j,{command:"node verify",ok:false,summary:"ledger could not be closed",details:["ledger close failed"],next_action:"Check the ledger path and try again."},2);return emit(out,q.j,r,code);};
+    let report:VerifyReport;try{report=verifyEvidence(q.f["--repo"],p,{relocate});}catch(e:unknown){return fin({command:"node verify",ok:false,summary:"repository could not be checked",details:[errMsg(e)],next_action:"Provide a readable repository directory with --repo <dir>."},2);}const ev=evaluate(env,p,b,report,ord);const results=ev.results.map((x:NodeResult)=>({node_id:x.node_id,status:x.status,...(x.reason?{reason:x.reason}:{})}));try{appendLedger(ledger,b,sha256(ed),results);}catch(e:unknown){if(errMsg(e)==="ledger exceeds 1048576 bytes")return fin({command:"node verify",ok:false,summary:"ledger is full",details:[errMsg(e)],next_action:"Archive the full ledger aside (mv) and rerun to start a fresh chain; audit archives with ownscout ledger verify."},2);return fin({command:"node verify",ok:false,summary:"ledger append failed",details:["node results could not be appended"],next_action:"Check the ledger and try again; no result was consumed."},2);}
+    let det=ev.results.map((x:NodeResult)=>`node "${x.node_id}": ${x.status}${x.reason?" ("+x.reason+")":""}`);
     if(!ev.ok&&relocate)det=det.concat(evidenceIssues(report));
     return fin({command:"node verify",ok:ev.ok,summary:ev.ok?"all nodes are evidence_current":"node evaluation failed",details:det,next_action:ev.ok?"The node envelope is recorded and ready for its declared workflow.":"Refresh or correct the failed evidence, then run node verification again."},ev.ok?0:1);
-  }catch(e:any){let summary="envelope validation failed",detail="node-envelope-v1 validation failed",next="Fix the envelope binding or graph, then run node verification again.";if(String(e.message).startsWith("ENVELOPE_PARSE")){summary="envelope could not be parsed";detail="strict envelope parsing failed";next="Provide one valid node-envelope-v1 JSON object with --envelope <file>."}return emit(out,q.j,{command:"node verify",ok:false,summary,details:[detail],next_action:next},2);}
+  }catch(e:unknown){let summary="envelope validation failed",detail="node-envelope-v1 validation failed",next="Fix the envelope binding or graph, then run node verification again.";if(String(errMsg(e)).startsWith("ENVELOPE_PARSE")){summary="envelope could not be parsed";detail="strict envelope parsing failed";next="Provide one valid node-envelope-v1 JSON object with --envelope <file>."}return emit(out,q.j,{command:"node verify",ok:false,summary,details:[detail],next_action:next},2);}
 }
 if (import.meta.url === `file://${process.argv[1]}`) {
   process.exitCode = run(process.argv.slice(2), process.stdout);

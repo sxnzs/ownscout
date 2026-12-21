@@ -20,18 +20,44 @@ const fixtures = path.join(root, "spec/parity/fixtures");
 const edge = path.join(fixtures, "edge");
 const repoFixture = path.join(fixtures, "repo");
 
-type JsonObject = { [key: string]: any };
+type PacketFixture = {
+  packet_id: string;
+  outcome: string;
+  authorization: { level: string; reason?: string };
+  freshness: { status?: string; [key: string]: unknown };
+  budget: { used_evidence: number; [key: string]: unknown };
+  evidence: Array<{
+    path: string;
+    line_start: number;
+    line_end: number;
+    content_hash: string;
+    [key: string]: unknown;
+  }>;
+  degradations: string[];
+  [key: string]: unknown;
+};
+type EnvelopeFixture = {
+  nodes: Array<{
+    node_id: string;
+    depends_on: string[];
+    verifier: string;
+    evidence_ids: string[];
+    [key: string]: unknown;
+  }>;
+  [key: string]: unknown;
+};
+type LedgerNodeResult = { node_id: string; status: string };
 
 function run(...args: string[]) {
   const result = spawnSync(bin, args, { cwd: root, encoding: "utf8" });
   return { code: result.status ?? -1, stdout: result.stdout, stderr: result.stderr };
 }
 
-function jsonFile(name: string): JsonObject {
-  return JSON.parse(readFileSync(name, "utf8"));
+function jsonFile<T = Record<string, unknown>>(name: string): T {
+  return JSON.parse(readFileSync(name, "utf8")) as T;
 }
 
-function writeJson(dir: string, name: string, value: any): string {
+function writeJson(dir: string, name: string, value: unknown): string {
   const file = path.join(dir, name);
   writeFileSync(file, JSON.stringify(value), { mode: 0o600 });
   return file;
@@ -45,16 +71,16 @@ function sha256(value: string): string {
   return createHash("sha256").update(value).digest("hex");
 }
 
-function packetVariant(mutate: (packet: JsonObject) => void): string {
+function packetVariant(mutate: (packet: PacketFixture) => void): string {
   const dir = tempDir();
-  const packet = jsonFile(path.join(fixtures, "packet-valid.json"));
+  const packet = jsonFile<PacketFixture>(path.join(fixtures, "packet-valid.json"));
   mutate(packet);
   return writeJson(dir, "packet.json", packet);
 }
 
-function envelopeVariant(mutate: (envelope: JsonObject) => void): string {
+function envelopeVariant(mutate: (envelope: EnvelopeFixture) => void): string {
   const dir = tempDir();
-  const envelope = jsonFile(path.join(fixtures, "envelope-valid.json"));
+  const envelope = jsonFile<EnvelopeFixture>(path.join(fixtures, "envelope-valid.json"));
   mutate(envelope);
   return writeJson(dir, "envelope.json", envelope);
 }
@@ -126,12 +152,12 @@ test("contract rejects every invalid parity variant", () => {
 
 test("contract enforces complete packet requirements", () => {
   const cases = [
-    ["stale freshness", (p: JsonObject) => { p.freshness.status = "stale"; }, "freshness.status"],
-    ["empty evidence", (p: JsonObject) => { p.evidence = []; }, "complete packet requires at least one evidence"],
-    ["negative budget", (p: JsonObject) => { p.budget.used_evidence = -1; }, "budget.used_evidence"],
-    ["used evidence over limit", (p: JsonObject) => { p.budget.used_evidence = 2; }, "used evidence exceeds"],
-    ["degradation", (p: JsonObject) => { p.degradations = ["limited"]; }, "complete packet cannot contain degradations"],
-    ["forbidden autonomous failure", (p: JsonObject) => {
+    ["stale freshness", (p: PacketFixture) => { p.freshness.status = "stale"; }, "freshness.status"],
+    ["empty evidence", (p: PacketFixture) => { p.evidence = []; }, "complete packet requires at least one evidence"],
+    ["negative budget", (p: PacketFixture) => { p.budget.used_evidence = -1; }, "budget.used_evidence"],
+    ["used evidence over limit", (p: PacketFixture) => { p.budget.used_evidence = 2; }, "used evidence exceeds"],
+    ["degradation", (p: PacketFixture) => { p.degradations = ["limited"]; }, "complete packet cannot contain degradations"],
+    ["forbidden autonomous failure", (p: PacketFixture) => {
       p.outcome = "blocked";
     }, "authorization.level"],
   ] as const;
@@ -293,7 +319,7 @@ test("node envelope rejects strict parse and graph validation failures", () => {
 
 test("node evaluates independent graph branches in deterministic order", () => {
   const dir = tempDir();
-  const envelope = jsonFile(path.join(fixtures, "envelope-valid.json"));
+  const envelope = jsonFile<EnvelopeFixture>(path.join(fixtures, "envelope-valid.json"));
   envelope.nodes = [
     { node_id: "z", depends_on: [], verifier: "evidence.current", evidence_ids: ["evidence-1"] },
     { node_id: "d", depends_on: ["c", "b"], verifier: "evidence.current", evidence_ids: ["evidence-1"] },
@@ -312,8 +338,8 @@ test("node evaluates independent graph branches in deterministic order", () => {
   const value = assertJsonResult(result.stdout, "node verify", true);
   assert.deepEqual(value.details.map((x: string) => x.match(/node "([^"]+)"/)?.[1]), ["a", "b", "c", "d", "z"]);
   const record = JSON.parse(readFileSync(ledger, "utf8"));
-  assert.deepEqual(record.node_results.map((x: JsonObject) => x.node_id), ["a", "b", "c", "d", "z"]);
-  assert.deepEqual(record.node_results.map((x: JsonObject) => x.status), Array(5).fill("evidence_current"));
+  assert.deepEqual(record.node_results.map((x: LedgerNodeResult) => x.node_id), ["a", "b", "c", "d", "z"]);
+  assert.deepEqual(record.node_results.map((x: LedgerNodeResult) => x.status), Array(5).fill("evidence_current"));
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -331,7 +357,7 @@ test("node marks failed evidence and downstream nodes blocked", () => {
   assert.match(value.details[0], /node "a".*failed/);
   assert.match(value.details[1], /node "b".*blocked/);
   const record = JSON.parse(readFileSync(ledger, "utf8"));
-  assert.deepEqual(record.node_results.map((x: JsonObject) => x.status), ["failed", "blocked"]);
+  assert.deepEqual(record.node_results.map((x: LedgerNodeResult) => x.status), ["failed", "blocked"]);
   rmSync(dir, { recursive: true, force: true });
 });
 

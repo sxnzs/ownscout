@@ -93,9 +93,14 @@ func baseEnvelope(packetID, binding string) map[string]any {
 }
 
 func deepCopy(value map[string]any) map[string]any {
-	data, _ := json.Marshal(value)
+	data, err := json.Marshal(value)
+	if err != nil {
+		panic(err)
+	}
 	copied := map[string]any{}
-	_ = json.Unmarshal(data, &copied)
+	if err := json.Unmarshal(data, &copied); err != nil {
+		panic(err)
+	}
 	return copied
 }
 

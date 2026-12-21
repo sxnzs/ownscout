@@ -28,7 +28,7 @@ Published benchmarks measure retrieval relevance/recall and downstream functiona
 No published evaluation of Blood+OwnScout was found; a controlled mutation experiment on an existing repo-level benchmark, with a plain-search baseline and separate freshness, entailment and recall metrics, would isolate its added value.
 
 ### Cited Findings
-- OwnScout's collector (`ownscout-blood`) runs Blood's `bfd`/`bgrep`, hashes each observed line, rechecks with OwnScout, and requires HEAD stability before emitting a packet; the verifier later re-hashes cited spans and can relocate moved content without changing the failing verdict. — [OwnScout README](file:///home/sainz/Code/projects/ownscout/README.md) (local, accessed 16 Dec 2026)
+- OwnScout's collector (`ownscout-blood`, now integrated as `ownscout collect`) runs Blood's `bfd`/`bgrep`, hashes each observed line, rechecks with OwnScout, and requires HEAD stability before emitting a packet; the verifier later re-hashes cited spans and can relocate moved content without changing the failing verdict. — [OwnScout README](../../README.md) (local, accessed 16 Dec 2026)
 - Existing repo-level benchmarks supply tasks and context sources: RepoBench-R provides cross-file retrieval examples — [arXiv:2306.03091](https://arxiv.org/abs/2306.03091); CodeRAG-Bench provides repository-level tasks and retrieval evaluation — [arXiv:2406.14497](https://arxiv.org/abs/2406.14497); SWE-bench provides real issue tasks with patch/test-based success labels — [arXiv:2310.06770](https://arxiv.org/abs/2310.06770).
 - Ragas defines separate retrieval and faithfulness axes, supporting separate reporting rather than a single score — [arXiv:2309.15217](https://arxiv.org/abs/2309.15217).
 

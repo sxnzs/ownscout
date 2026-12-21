@@ -32,7 +32,12 @@ echo "== protected paths"
 # For a rename ("R  old -> new") the destination is the protected-path risk, so
 # resolve to the post-'->' path before filtering; a port file renamed into
 # internal/ must not escape the check.
-touched="$(git status --porcelain | sed 's/^...//; s/.* -> //' | grep -v "^ports/" || true)"
+if command -v bgrep >/dev/null 2>&1; then
+  filter_ports() { bgrep -v '^ports/'; }
+else
+  filter_ports() { grep -v '^ports/'; }
+fi
+touched="$(git status --porcelain | sed 's/^...//; s/.* -> //' | filter_ports || true)"
 if [ -n "$touched" ]; then
   echo "FAIL: changes outside the port directories:"
   echo "$touched"

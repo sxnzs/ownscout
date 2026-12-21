@@ -50,7 +50,10 @@ func parseGo(src []byte) (indexedFile, error) {
 	index := indexedFile{Package: f.Name.Name}
 	imports := map[string]string{}
 	for _, imp := range f.Imports {
-		p, _ := strconv.Unquote(imp.Path.Value)
+		p, err := strconv.Unquote(imp.Path.Value)
+		if err != nil {
+			continue
+		}
 		alias := path.Base(p)
 		if imp.Name != nil {
 			alias = imp.Name.Name
@@ -58,58 +61,88 @@ func parseGo(src []byte) (indexedFile, error) {
 		imports[alias] = p
 	}
 	lines := bytes.Split(src, []byte("\n"))
-	for _, item := range f.Decls {
-		var d declaration
-		start := item.Pos()
-		switch decl := item.(type) {
-		case *ast.FuncDecl:
-			d.Name = decl.Name.Name
-			d.Function = decl.Recv == nil && d.Name != "init"
-			if decl.Doc != nil {
-				start = decl.Doc.Pos()
-			}
-		case *ast.GenDecl:
-			if decl.Tok == token.IMPORT || len(decl.Specs) == 0 {
-				continue
-			}
-			switch spec := decl.Specs[0].(type) {
-			case *ast.TypeSpec:
-				d.Name = spec.Name.Name
-			case *ast.ValueSpec:
-				d.Name = spec.Names[0].Name
-			}
-			if decl.Doc != nil {
-				start = decl.Doc.Pos()
-			}
-		default:
-			continue
-		}
+	newDecl := func(name string, function bool, start, end token.Pos, node ast.Node) declaration {
 		// Ignore //line directives: citations address physical file lines.
-		d.First = fs.PositionFor(start, false).Line
-		d.Last = fs.PositionFor(item.End(), false).Line
-		d.Terms = frequencies(string(bytes.Join(lines[d.First-1:d.Last], []byte("\n"))))
+		first := fs.PositionFor(start, false).Line
+		last := fs.PositionFor(end, false).Line
+		d := declaration{
+			Name:     name,
+			First:    first,
+			Last:     last,
+			Function: function,
+			Terms:    frequencies(string(bytes.Join(lines[first-1:last], []byte("\n")))),
+		}
 		seen := map[string]bool{}
-		ast.Inspect(item, func(n ast.Node) bool {
+		ast.Inspect(node, func(n ast.Node) bool {
 			call, ok := n.(*ast.CallExpr)
 			if !ok {
 				return true
 			}
-			var name string
+			var callee string
 			switch fn := call.Fun.(type) {
 			case *ast.Ident:
-				name = fn.Name
+				callee = fn.Name
 			case *ast.SelectorExpr:
 				if id, ok := fn.X.(*ast.Ident); ok && imports[id.Name] != "" {
-					name = imports[id.Name] + "." + fn.Sel.Name
+					callee = imports[id.Name] + "." + fn.Sel.Name
 				}
 			}
-			if name != "" && !seen[name] {
-				d.Calls = append(d.Calls, name)
-				seen[name] = true
+			if callee != "" && !seen[callee] {
+				d.Calls = append(d.Calls, callee)
+				seen[callee] = true
 			}
 			return true
 		})
-		index.Decls = append(index.Decls, d)
+		return d
+	}
+	for _, item := range f.Decls {
+		switch decl := item.(type) {
+		case *ast.FuncDecl:
+			start := item.Pos()
+			if decl.Doc != nil {
+				start = decl.Doc.Pos()
+			}
+			index.Decls = append(index.Decls, newDecl(decl.Name.Name, decl.Recv == nil && decl.Name.Name != "init", start, item.End(), item))
+		case *ast.GenDecl:
+			if decl.Tok == token.IMPORT || len(decl.Specs) == 0 {
+				continue
+			}
+			if len(decl.Specs) == 1 {
+				start := item.Pos()
+				if decl.Doc != nil {
+					start = decl.Doc.Pos()
+				}
+				switch spec := decl.Specs[0].(type) {
+				case *ast.TypeSpec:
+					index.Decls = append(index.Decls, newDecl(spec.Name.Name, false, start, item.End(), item))
+				case *ast.ValueSpec:
+					for _, id := range spec.Names {
+						index.Decls = append(index.Decls, newDecl(id.Name, false, start, item.End(), item))
+					}
+				}
+				continue
+			}
+			for _, s := range decl.Specs {
+				switch spec := s.(type) {
+				case *ast.TypeSpec:
+					start := spec.Pos()
+					if spec.Doc != nil {
+						start = spec.Doc.Pos()
+					}
+					index.Decls = append(index.Decls, newDecl(spec.Name.Name, false, start, spec.End(), spec))
+				case *ast.ValueSpec:
+					start := spec.Pos()
+					if spec.Doc != nil {
+						start = spec.Doc.Pos()
+					}
+					for _, id := range spec.Names {
+						index.Decls = append(index.Decls, newDecl(id.Name, false, start, spec.End(), spec))
+					}
+				}
+			}
+		default:
+			continue
+		}
 	}
 	return index, nil
 }
@@ -137,7 +170,7 @@ func readSource(root *os.Root, name string) ([]byte, error) {
 	return data, nil
 }
 
-func cachePath(repo string) (string, error) {
+func cachePath(repo string, tests bool) (string, error) {
 	base, err := os.UserCacheDir()
 	if err != nil {
 		return "", err
@@ -157,7 +190,8 @@ func cachePath(repo string) (string, error) {
 	if rel, err := filepath.Rel(repo, resolved); err != nil || filepath.IsLocal(rel) {
 		return "", fmt.Errorf("cache must be outside the checkout; omit --cache")
 	}
-	return filepath.Join(resolved, fmt.Sprintf("%x.json", sha256.Sum256([]byte(repo)))), nil
+	key := fmt.Sprintf("%s\x00tests=%t", repo, tests)
+	return filepath.Join(resolved, fmt.Sprintf("%x.json", sha256.Sum256([]byte(key)))), nil
 }
 
 func saveIndex(name string, files map[string]indexedFile) error {
@@ -191,7 +225,7 @@ func buildIndex(root *os.Root, cache, tests bool, only string) ([]*document, inv
 	var prev map[string]indexedFile
 	var name string
 	if cache {
-		name, err = cachePath(root.Name())
+		name, err = cachePath(root.Name(), tests)
 		if err != nil {
 			return nil, stats, err
 		}
