@@ -1,0 +1,63 @@
+// Flag parsing and help/json detection for the command line.
+namespace cli
+
+/// Parsed command flags and whether JSON output was requested.
+pub struct Flags {
+    pub values: Map<str, str>
+    pub json: bool
+}
+
+/// The value recorded for a flag, or the empty string when it is absent.
+pub fn Flags.value(f: Flags, name: str) -> str {
+    f.values.lookup(name) ?? ""
+}
+
+/// Whether a flag is present with a non-empty value.
+pub fn Flags.is_set(f: Flags, name: str) -> bool {
+    (f.values.lookup(name) ?? "").len() > 0
+}
+
+/// Parses subcommand flags; valued flags take an argument, switches record "true".
+pub fn parse_flags(args: Vec<str>, valued: Vec<str>, switches: Vec<str>) -> Flags fails { fault.Failed } {
+    let values: Map<str, str> = Map.new()
+    let json: bool = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--json" {
+            json = true
+        } else if switches.contains(arg) {
+            values.insert(arg.clone(), "true")
+        } else if valued.contains(arg) {
+            if i + 1 >= args.len() || args[i + 1].starts_with("-") {
+                fail fault.Failed { text: "$arg requires a value" }
+            }
+            values.insert(arg.clone(), args[i + 1].clone())
+            i += 1
+        } else {
+            fail fault.Failed { text: "unknown flag or argument '$arg'" }
+        }
+        i += 1
+    }
+    Flags { values: values, json: json }
+}
+
+/// Whether any argument asks for help.
+pub fn has_help(args: Vec<str>) -> bool {
+    for arg in args {
+        if arg == "--help" || arg == "-h" {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether any argument asks for JSON output.
+pub fn has_json(args: Vec<str>) -> bool {
+    for arg in args {
+        if arg == "--json" {
+            return true
+        }
+    }
+    false
+}

@@ -1,0 +1,76 @@
+// Checks flag parsing, flag accessors and help/json detection.
+namespace cli
+
+test "parse_flags reads valued flags and switches" {
+    let f = parse_flags(["--packet", "x.json", "--relocate"], ["--packet"], ["--relocate"])?
+    assert f.value("--packet") == "x.json"
+    assert f.is_set("--packet")
+    assert f.value("--relocate") == "true"
+    assert f.is_set("--relocate")
+    assert !f.json
+    assert f.value("--ledger") == ""
+    assert !f.is_set("--ledger")
+}
+
+test "parse_flags rejects a value starting with a dash" {
+    let text = try {
+        parse_flags(["--packet", "--relocate"], ["--packet"], ["--relocate"])?
+        ""
+    } catch {
+        fault.Failed { text } => text,
+    }
+    assert text == "--packet requires a value"
+}
+
+test "parse_flags rejects a missing value at the end" {
+    let text = try {
+        parse_flags(["--packet"], ["--packet"], [])?
+        ""
+    } catch {
+        fault.Failed { text } => text,
+    }
+    assert text == "--packet requires a value"
+}
+
+test "parse_flags rejects an unknown argument" {
+    let text = try {
+        parse_flags(["--wat"], ["--packet"], [])?
+        ""
+    } catch {
+        fault.Failed { text } => text,
+    }
+    assert text == "unknown flag or argument '--wat'"
+}
+
+test "parse_flags keeps the last repeated flag" {
+    let f = parse_flags(["--repo", "a", "--repo", "b"], ["--repo"], [])?
+    assert f.value("--repo") == "b"
+}
+
+test "parse_flags accepts json in any position" {
+    let before = parse_flags(["--json", "--packet", "x.json"], ["--packet"], [])?
+    assert before.json
+    assert before.value("--packet") == "x.json"
+    let after = parse_flags(["--packet", "x.json", "--json"], ["--packet"], [])?
+    assert after.json
+    assert after.value("--packet") == "x.json"
+    assert !after.values.contains("--json")
+}
+
+test "Flags is_set requires a non-empty value" {
+    let values: Map<str, str> = Map.new()
+    values.insert("--empty", "")
+    let f = Flags { values: values, json: false }
+    assert !f.is_set("--empty")
+    assert !f.is_set("--absent")
+    assert f.value("--empty") == ""
+}
+
+test "has_help and has_json scan every argument" {
+    assert has_help(["--help"])
+    assert has_help(["contract", "validate", "-h"])
+    assert !has_help(["contract", "validate"])
+    assert has_json(["--packet", "x", "--json"])
+    assert has_json(["--json"])
+    assert !has_json(["--packet", "x"])
+}

@@ -1,0 +1,200 @@
+// Tests for packet evidence verification and relocation verdict stability.
+namespace evidence
+
+priv const VERIFY_TEST_HASH_ALPHA_BETA: str = "e49c81e2d2f84e259d40e2fb8192f3bcd198b355184845d76d8f58807d0d78ee"
+priv const VERIFY_TEST_HASH_GAMMA_DELTA: str = "87ff44af35b2a16273a7989f0902a7999558dd8f9e4c9f74fb21b9ee33ebe419"
+priv const VERIFY_TEST_HASH_BETA: str = "f2c82decdd7181cf98945929a62598db7e6b477e11f6e0eb0ae97020eff151ad"
+priv const VERIFY_TEST_ZEROS: str = "0000000000000000000000000000000000000000000000000000000000000000"
+
+priv fn evidence_verify_test_case(
+    root: str,
+    path: str,
+    contents: str,
+    line_start: i64,
+    line_end: i64,
+    expected: str,
+    want_status: Status,
+    want_ok: bool,
+    want_message: str,
+) needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError, fault.Failed } {
+    if contents != "" {
+        std.sys.write_text(gofs.join(root, path), contents)?
+    }
+    let item = contract.Evidence {
+        evidence_id: "evidence-1",
+        path: path.clone(),
+        line_start: line_start,
+        line_end: line_end,
+        content_hash: expected.clone(),
+        verifier_status: "failed",
+    }
+    let items: Vec<contract.Evidence> = []
+    items.push(item)
+    let packet = contract.Packet { evidence: Option.Some(items) }
+
+    let report = verify_packet(root, root, packet, false)?
+    assert report.ok == want_ok
+    assert report.results.len() == 1
+    assert report.results[0].status == want_status
+    if want_message != "" {
+        assert report.results[0].message.contains(want_message)
+    }
+    if packet.evidence is .Some(entries) {
+        assert entries[0].verifier_status == "failed"
+    }
+    if want_status == Status.Verified {
+        assert report.results[0].actual_hash == VERIFY_TEST_HASH_ALPHA_BETA
+    }
+}
+
+test "verify packet matches the Go table cases" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("evidence-verify")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+
+        evidence_verify_test_case(
+            root,
+            "notes.txt",
+            "alpha\nbeta\ngamma\n",
+            1,
+            2,
+            VERIFY_TEST_HASH_ALPHA_BETA,
+            Status.Verified,
+            true,
+            "",
+        )?
+        evidence_verify_test_case(
+            root,
+            "notes.txt",
+            "alpha\nbeta\n",
+            1,
+            2,
+            VERIFY_TEST_ZEROS,
+            Status.Failed,
+            false,
+            "content hash mismatch",
+        )?
+        evidence_verify_test_case(
+            root,
+            "missing.txt",
+            "",
+            1,
+            1,
+            VERIFY_TEST_ZEROS,
+            Status.Failed,
+            false,
+            "cannot access evidence path",
+        )?
+        evidence_verify_test_case(
+            root,
+            "notes.txt",
+            "alpha\nbeta\n",
+            2,
+            1,
+            VERIFY_TEST_HASH_BETA,
+            Status.Failed,
+            false,
+            "invalid line range",
+        )?
+        evidence_verify_test_case(
+            root,
+            "/etc/hosts",
+            "",
+            1,
+            1,
+            VERIFY_TEST_ZEROS,
+            Status.Failed,
+            false,
+            "repository-relative",
+        )?
+        evidence_verify_test_case(
+            root,
+            "../outside.txt",
+            "",
+            1,
+            1,
+            VERIFY_TEST_ZEROS,
+            Status.Failed,
+            false,
+            "parent component",
+        )?
+
+        let outside_temp = std.test.TempDir.with_prefix("evidence-outside")?
+        defer std.test.TempDir.close_quiet(move outside_temp)
+        let outside = outside_temp.join("outside.txt")?
+        std.sys.write_text(outside, "outside\n")?
+        let link = temp.join("escape.txt")?
+        std.os.symlink(outside, link)?
+        evidence_verify_test_case(
+            root,
+            "escape.txt",
+            "",
+            1,
+            1,
+            VERIFY_TEST_ZEROS,
+            Status.Failed,
+            false,
+            "symlink",
+        )?
+
+        evidence_verify_test_case(
+            root,
+            "notes.txt",
+            "alpha\r\nbeta\r\n",
+            1,
+            2,
+            "sha256:${VERIFY_TEST_HASH_ALPHA_BETA}",
+            Status.Verified,
+            true,
+            "",
+        )?
+    }
+}
+
+test "verify packet accepts empty evidence as okay" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("evidence-verify-empty")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let report = verify_packet(root, root, contract.Packet {}, false)?
+        assert report.ok
+        assert report.results.len() == 0
+        assert report.verified_count == 0
+        assert report.failed_count == 0
+        assert report.skipped_count == 0
+    }
+}
+
+test "relocation does not change the verdict" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("evidence-relocate-verdict")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        std.sys.write_text(gofs.join(root, "notes.txt"), "alpha\nbeta\ngamma\ndelta\n")?
+
+        let item = contract.Evidence {
+            evidence_id: "evidence-1",
+            path: "notes.txt",
+            line_start: 1,
+            line_end: 2,
+            content_hash: "sha256:${VERIFY_TEST_HASH_GAMMA_DELTA}",
+        }
+        let items: Vec<contract.Evidence> = []
+        items.push(item)
+        let packet = contract.Packet { evidence: Option.Some(items) }
+
+        let plain = verify_packet(root, root, packet, false)?
+        let annotated = verify_packet(root, root, packet, true)?
+        assert plain.ok == annotated.ok && !plain.ok
+        assert annotated.verified_count == plain.verified_count
+        assert annotated.failed_count == plain.failed_count
+        assert annotated.skipped_count == plain.skipped_count
+        assert annotated.results[0].status == Status.Failed
+        assert annotated.results[0].actual_hash == plain.results[0].actual_hash
+        assert annotated.results[0].message.contains(
+            "content relocates to lines 3-4 (shift +2; nearest matching window)",
+        )
+        assert !plain.results[0].message.contains("relocates")
+    }
+}

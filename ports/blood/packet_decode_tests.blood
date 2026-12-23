@@ -1,0 +1,1462 @@
+// Tests for strict packet decoding, matching the Go nodepacket tests.
+namespace nodepacket
+
+priv const PACKET_TEST_VALID_JSON: str = r#"{"packet_id":"packet-1","schema_version":"v1","repo_root":"/repo","head_commit":"abc123","request_id":"request-1","issued_at":"2026-09-05T00:00:00Z","outcome":"complete","freshness":{"head_commit":"abc123","head_anchor":"abc123","status":"current","current":true,"is_current":true,"checked_at":"2026-09-05T00:00:00Z"},"authorization":{"level":"autonomous","reason":"verified"},"budget":{"max_evidence":10,"used_evidence":1,"max_bytes":1024,"used_bytes":10},"evidence":[{"evidence_id":"e1","kind":"file","path":"one.go","commit":"abc123","line_start":1,"line_end":2,"source":"repository","content_hash":"evidence-hash","collected_at":"2026-09-05T00:00:00Z","verifier_status":"verified"}],"degradations":[],"provenance":{"collector":"collector","tool":"compat-tool","version":"1","tool_version":"compat-1"},"packet_hash":"producer-hash"}"#
+
+priv const PACKET_TEST_FRESHNESS_JSON: str = r#"{"head_commit":"abc123","head_anchor":"abc123","status":"current","current":true,"is_current":true,"checked_at":"2026-09-05T00:00:00Z"}"#
+priv const PACKET_TEST_AUTHORIZATION_JSON: str = r#"{"level":"autonomous","reason":"verified"}"#
+priv const PACKET_TEST_BUDGET_JSON: str = r#"{"max_evidence":10,"used_evidence":1,"max_bytes":1024,"used_bytes":10}"#
+priv const PACKET_TEST_EVIDENCE_JSON: str = r#"{"evidence_id":"e1","kind":"file","path":"one.go","commit":"abc123","line_start":1,"line_end":2,"source":"repository","content_hash":"evidence-hash","collected_at":"2026-09-05T00:00:00Z","verifier_status":"verified"}"#
+priv const PACKET_TEST_PROVENANCE_JSON: str = r#"{"collector":"collector","tool":"compat-tool","version":"1","tool_version":"compat-1"}"#
+
+priv const PACKET_TEST_FIXTURE_HEAD: str = "0123456789abcdef0123456789abcdef01234567"
+priv const PACKET_TEST_FIXTURE_HASH_A: str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const PACKET_TEST_FIXTURE_HASH_B: str = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+priv fn packet_test_valid_json() -> str {
+    PACKET_TEST_VALID_JSON.clone()
+}
+
+priv fn packet_test_evidence_items() -> Vec<contract.Evidence> {
+    let items: Vec<contract.Evidence> = []
+    items.push(contract.Evidence {
+        evidence_id: "e1",
+        kind: "file",
+        path: "one.go",
+        commit: "abc123",
+        line_start: 1,
+        line_end: 2,
+        source: "repository",
+        content_hash: "evidence-hash",
+        collected_at: "2026-09-05T00:00:00Z",
+        verifier_status: "verified",
+    })
+    items
+}
+
+priv fn packet_test_packet() -> contract.Packet {
+    let evidence = packet_test_evidence_items()
+    let degradations: Vec<str> = []
+    contract.Packet {
+        packet_id: "packet-1",
+        schema_version: "v1",
+        repo_root: "/repo",
+        head_commit: "abc123",
+        request_id: "request-1",
+        issued_at: "2026-09-05T00:00:00Z",
+        outcome: "complete",
+        freshness: contract.Freshness {
+            head_commit: "abc123",
+            head_anchor: "abc123",
+            status: "current",
+            current: true,
+            is_current: true,
+            checked_at: "2026-09-05T00:00:00Z",
+        },
+        authorization: contract.Authorization { level: "autonomous", reason: "verified" },
+        budget: contract.Budget {
+            max_evidence: 10,
+            used_evidence: 1,
+            max_bytes: 1024,
+            used_bytes: 10,
+        },
+        evidence: .Some(evidence),
+        degradations: .Some(degradations),
+        provenance: contract.Provenance {
+            collector: "collector",
+            tool: "compat-tool",
+            version: "1",
+            tool_version: "compat-1",
+        },
+        packet_hash: "producer-hash",
+    }
+}
+
+priv fn packet_test_fixture_evidence() -> contract.Evidence {
+    contract.Evidence {
+        evidence_id: "evidence-001",
+        kind: "source_span",
+        path: "internal/example.go",
+        commit: PACKET_TEST_FIXTURE_HEAD,
+        line_start: 10,
+        line_end: 14,
+        source: "local_repository",
+        content_hash: PACKET_TEST_FIXTURE_HASH_A,
+        collected_at: "2026-09-05T12:00:01Z",
+        verifier_status: "verified",
+    }
+}
+
+priv fn packet_test_fixture_with_evidence(e: contract.Evidence) -> Option<Vec<contract.Evidence>> {
+    let items: Vec<contract.Evidence> = []
+    items.push(e.clone())
+    .Some(items)
+}
+
+priv fn packet_test_fixture_verified_evidence() -> Option<Vec<contract.Evidence>> {
+    packet_test_fixture_with_evidence(packet_test_fixture_evidence())
+}
+
+priv fn packet_test_fixture_empty_evidence() -> Option<Vec<contract.Evidence>> {
+    let items: Vec<contract.Evidence> = []
+    .Some(items)
+}
+
+priv fn packet_test_fixture_empty_degradations() -> Option<Vec<str>> {
+    let items: Vec<str> = []
+    .Some(items)
+}
+
+priv fn packet_test_fixture_valid() -> contract.Packet {
+    contract.Packet {
+        packet_id: "packet-001",
+        schema_version: "v1",
+        repo_root: "/workspace/example",
+        head_commit: PACKET_TEST_FIXTURE_HEAD,
+        request_id: "request-001",
+        issued_at: "2026-09-05T12:00:00Z",
+        outcome: "complete",
+        freshness: contract.Freshness { head_commit: PACKET_TEST_FIXTURE_HEAD, status: "current" },
+        authorization: contract.Authorization { level: "autonomous" },
+        budget: contract.Budget {
+            max_evidence: 10,
+            used_evidence: 1,
+            max_bytes: 100000,
+            used_bytes: 512,
+        },
+        evidence: packet_test_fixture_verified_evidence(),
+        degradations: packet_test_fixture_empty_degradations(),
+        provenance: contract.Provenance { collector: "ownscout", version: "0" },
+        packet_hash: PACKET_TEST_FIXTURE_HASH_B,
+    }
+}
+
+priv fn packet_test_assert_evidence(got: Option<Vec<contract.Evidence>>, want: Option<Vec<contract.Evidence>>) {
+    assert got.is_some() == want.is_some()
+    if got is .Some(got_items) {
+        if want is .Some(want_items) {
+            assert got_items.len() == want_items.len()
+            for i in 0..got_items.len() {
+                assert got_items[i].evidence_id == want_items[i].evidence_id
+                assert got_items[i].kind == want_items[i].kind
+                assert got_items[i].path == want_items[i].path
+                assert got_items[i].commit == want_items[i].commit
+                assert got_items[i].line_start == want_items[i].line_start
+                assert got_items[i].line_end == want_items[i].line_end
+                assert got_items[i].source == want_items[i].source
+                assert got_items[i].content_hash == want_items[i].content_hash
+                assert got_items[i].collected_at == want_items[i].collected_at
+                assert got_items[i].verifier_status == want_items[i].verifier_status
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+priv fn packet_test_assert_degradations(got: Option<Vec<str>>, want: Option<Vec<str>>) {
+    assert got.is_some() == want.is_some()
+    if got is .Some(got_items) {
+        if want is .Some(want_items) {
+            assert got_items.len() == want_items.len()
+            for i in 0..got_items.len() {
+                assert got_items[i] == want_items[i]
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+priv fn packet_test_assert_packet(got: contract.Packet, want: contract.Packet) {
+    assert got.packet_id == want.packet_id
+    assert got.schema_version == want.schema_version
+    assert got.repo_root == want.repo_root
+    assert got.head_commit == want.head_commit
+    assert got.request_id == want.request_id
+    assert got.issued_at == want.issued_at
+    assert got.outcome == want.outcome
+    assert got.freshness.head_commit == want.freshness.head_commit
+    assert got.freshness.head_anchor == want.freshness.head_anchor
+    assert got.freshness.status == want.freshness.status
+    assert got.freshness.current == want.freshness.current
+    assert got.freshness.is_current == want.freshness.is_current
+    assert got.freshness.checked_at == want.freshness.checked_at
+    assert got.authorization.level == want.authorization.level
+    assert got.authorization.reason == want.authorization.reason
+    assert got.budget.max_evidence == want.budget.max_evidence
+    assert got.budget.used_evidence == want.budget.used_evidence
+    assert got.budget.max_bytes == want.budget.max_bytes
+    assert got.budget.used_bytes == want.budget.used_bytes
+    packet_test_assert_evidence(got.evidence, want.evidence)
+    packet_test_assert_degradations(got.degradations, want.degradations)
+    assert got.provenance.collector == want.provenance.collector
+    assert got.provenance.tool == want.provenance.tool
+    assert got.provenance.version == want.provenance.version
+    assert got.provenance.tool_version == want.provenance.tool_version
+    assert got.packet_hash == want.packet_hash
+}
+
+priv fn packet_test_try_decode(data: [u8]) -> Option<DecodeError> {
+    let result: Option<DecodeError> = try {
+        let _ = decode(data)?
+        .None
+    } catch {
+        DecodeError { field, reason } => .Some(DecodeError { field: field, reason: reason })
+    }
+    result
+}
+
+priv fn packet_test_assert_decoded(data: [u8], want: contract.Packet) {
+    let before = std.slice.to_vec(data)
+    let got = try {
+        decode(data)?
+    } catch {
+        DecodeError { .. } => {
+            assert false
+            contract.Packet {}
+        }
+    }
+    packet_test_assert_packet(got, want)
+    let decoded = decode_valid(data)
+    assert decoded.violations.len() == 0
+    assert !decoded.failed_decode()
+    packet_test_assert_packet(decoded.packet, want)
+    assert std.slice.eq(before.view_of(), data)
+}
+
+priv fn packet_test_assert_rejected(data: [u8], field: str, reason: str) {
+    let before = std.slice.to_vec(data)
+    let failure = packet_test_try_decode(data)
+    match failure {
+        .Some(err) => {
+            if reason != "" {
+                assert DecodeError.text(err).contains(reason)
+            }
+            let decoded = decode_valid(data)
+            packet_test_assert_packet(decoded.packet, contract.Packet {})
+            assert decoded.violations.len() == 1
+            if decoded.violations.len() == 1 {
+                assert decoded.violations[0].rule == RULE_DECODE
+                assert decoded.violations[0].field != ""
+                if field != "" {
+                    assert decoded.violations[0].field == field
+                }
+                assert decoded.violations[0].message == DecodeError.text(err)
+            }
+            assert decoded.failed_decode()
+        }
+        .None => assert false,
+    }
+    assert std.slice.eq(before.view_of(), data)
+}
+
+priv fn packet_test_assert_contract(data: [u8], want: contract.Packet, invalid: bool) {
+    let want_violations = contract.validate_packet(want)
+    assert (want_violations.len() != 0) == invalid
+    let got = try {
+        decode(data)?
+    } catch {
+        DecodeError { .. } => {
+            assert false
+            contract.Packet {}
+        }
+    }
+    packet_test_assert_packet(got, want)
+    let decoded = decode_valid(data)
+    packet_test_assert_packet(decoded.packet, want)
+    assert !decoded.failed_decode()
+    assert decoded.violations.len() == want_violations.len()
+    if decoded.violations.len() == want_violations.len() {
+        for i in 0..want_violations.len() {
+            assert decoded.violations[i].rule == want_violations[i].rule
+            assert decoded.violations[i].field == want_violations[i].field
+            assert decoded.violations[i].message == want_violations[i].message
+        }
+    }
+}
+
+priv fn packet_test_replace_one(data: str, old: str, replacement: str) -> str {
+    let at = std.text.find_sub_in(data, 0, data.len(), old) ?? std.u64.MAX
+    if at == std.u64.MAX {
+        assert false
+        return data.clone()
+    }
+    let out = ""
+    out.push(data[0..at])
+    out.push(replacement)
+    out.push(data[at + old.len()..])
+    out
+}
+
+priv fn packet_test_entry(field: str, value: str) -> str {
+    let out = "\""
+    out.push(field)
+    out.push("\":")
+    out.push(value)
+    out
+}
+
+priv fn packet_test_join(parts: Vec<str>) -> str {
+    let out = ""
+    for part in parts {
+        out.push(part)
+    }
+    out
+}
+
+priv fn packet_test_remove_entry(original: str, entry: str) -> str {
+    let at = std.text.find_sub_in(original, 0, original.len(), entry) ?? std.u64.MAX
+    if at == std.u64.MAX {
+        assert false
+        return original.clone()
+    }
+    let out = ""
+    if at > 0 && original.byte(at - 1) == '{' {
+        let after = at + entry.len()
+        let end = if after < original.len() && original.byte(after) == ',' { after + 1 } else { after }
+        out.push(original[0..at])
+        out.push(original[end..])
+    } else {
+        out.push(original[0..at - 1])
+        out.push(original[at + entry.len()..])
+    }
+    out
+}
+
+priv fn packet_test_bytes_replaced(data: str, old: str, byte: u8) -> Vec<u8> {
+    let at = std.text.find_sub_in(data, 0, data.len(), old) ?? std.u64.MAX
+    if at == std.u64.MAX {
+        assert false
+        return []
+    }
+    let out: Vec<u8> = []
+    out.push_bytes(std.bytes.of_str(data[0..at]))
+    out.push(byte)
+    out.push_bytes(std.bytes.of_str(data[at + old.len()..]))
+    out
+}
+
+priv fn packet_test_bom_prefixed(data: str) -> Vec<u8> {
+    let out: Vec<u8> = [0xef, 0xbb, 0xbf]
+    out.push_bytes(std.bytes.of_str(data))
+    out
+}
+
+priv fn packet_test_assert_field_names(object_path: str, original: str, fields: Vec<(str, str)>) {
+    for (field, value) in fields {
+        let entry = packet_test_entry(field, value)
+        let path = if object_path == "packet" {
+            field.clone()
+        } else {
+            "${object_path}.${field}"
+        }
+        let upper = std.text.ascii_upper_str(field)
+        let alias = packet_test_entry(upper, value)
+
+        let duplicate = packet_test_join([entry.clone(), ",", entry.clone()])
+        let duplicate_changed = packet_test_replace_one(original, entry, duplicate)
+        let duplicate_data = packet_test_replace_one(packet_test_valid_json(), original, duplicate_changed)
+        packet_test_assert_rejected(duplicate_data, path, "duplicate key")
+
+        let case_changed = packet_test_replace_one(original, entry, alias)
+        let case_data = packet_test_replace_one(packet_test_valid_json(), original, case_changed)
+        packet_test_assert_rejected(case_data, object_path, "unknown field")
+
+        let before_changed = packet_test_replace_one(original, entry, packet_test_join([alias.clone(), ",", entry.clone()]))
+        let before_data = packet_test_replace_one(packet_test_valid_json(), original, before_changed)
+        packet_test_assert_rejected(before_data, object_path, "unknown field")
+
+        let after_changed = packet_test_replace_one(original, entry, packet_test_join([entry.clone(), ",", alias.clone()]))
+        let after_data = packet_test_replace_one(packet_test_valid_json(), original, after_changed)
+        packet_test_assert_rejected(after_data, object_path, "unknown field")
+    }
+    let unknown_changed = packet_test_replace_one(original, "{", "{\"extra\":{\"nested\":true},")
+    let unknown_data = packet_test_replace_one(packet_test_valid_json(), original, unknown_changed)
+    packet_test_assert_rejected(unknown_data, object_path, "unknown field")
+}
+
+priv fn packet_test_assert_type_rejections(
+    valid: str,
+    key: str,
+    value_json: str,
+    invalid_values: Vec<str>,
+    field: str,
+) {
+    let old = packet_test_entry(key, value_json)
+    for invalid in invalid_values {
+        let replacement = packet_test_entry(key, invalid)
+        let data = packet_test_replace_one(valid, old, replacement)
+        packet_test_assert_rejected(data, field, "")
+    }
+}
+
+priv fn packet_test_without_field(name: str) -> contract.Packet {
+    let p = packet_test_packet()
+    if name == "packet_id" {
+        p.packet_id = ""
+    } else if name == "schema_version" {
+        p.schema_version = ""
+    } else if name == "repo_root" {
+        p.repo_root = ""
+    } else if name == "head_commit" {
+        p.head_commit = ""
+    } else if name == "request_id" {
+        p.request_id = ""
+    } else if name == "issued_at" {
+        p.issued_at = ""
+    } else if name == "outcome" {
+        p.outcome = ""
+    } else if name == "freshness" {
+        p.freshness = contract.Freshness {}
+    } else if name == "authorization" {
+        p.authorization = contract.Authorization {}
+    } else if name == "budget" {
+        p.budget = contract.Budget {}
+    } else if name == "evidence" {
+        p.evidence = .None
+    } else if name == "degradations" {
+        p.degradations = .None
+    } else if name == "provenance" {
+        p.provenance = contract.Provenance {}
+    } else {
+        p.packet_hash = ""
+    }
+    p
+}
+
+test "decode success cases preserve fields and order" {
+    packet_test_assert_decoded(packet_test_valid_json(), packet_test_packet())
+    let padded = packet_test_join(["\n\t ", packet_test_valid_json(), " \r\n"])
+    packet_test_assert_decoded(padded, packet_test_packet())
+
+    let reordered = packet_test_join([
+        r#"{"authorization":"#,
+        PACKET_TEST_AUTHORIZATION_JSON.clone(),
+        r#","budget":"#,
+        PACKET_TEST_BUDGET_JSON.clone(),
+        r#","degradations":[],"evidence":["#,
+        PACKET_TEST_EVIDENCE_JSON.clone(),
+        r#"],"freshness":"#,
+        PACKET_TEST_FRESHNESS_JSON.clone(),
+        r#","head_commit":"abc123","issued_at":"2026-09-05T00:00:00Z","outcome":"complete","packet_hash":"producer-hash","packet_id":"packet-1","provenance":"#,
+        PACKET_TEST_PROVENANCE_JSON.clone(),
+        r#","repo_root":"/repo","request_id":"request-1","schema_version":"v1"}"#,
+    ])
+    packet_test_assert_decoded(reordered, packet_test_packet())
+
+    let escaped_top = packet_test_replace_one(
+        packet_test_valid_json(),
+        "\"packet_id\":",
+        "\"packet_\\u0069d\":",
+    )
+    packet_test_assert_decoded(escaped_top, packet_test_packet())
+    let escaped_nested = packet_test_replace_one(
+        packet_test_valid_json(),
+        "\"content_hash\":",
+        "\"content_\\u0068ash\":",
+    )
+    packet_test_assert_decoded(escaped_nested, packet_test_packet())
+}
+
+test "decode success keeps repeated keys in separate evidence objects" {
+    let second_json = packet_test_replace_one(
+        packet_test_replace_one(PACKET_TEST_EVIDENCE_JSON.clone(), "\"e1\"", "\"e2\""),
+        "\"one.go\"",
+        "\"two.go\"",
+    )
+    let two_objects = packet_test_join([
+        PACKET_TEST_EVIDENCE_JSON.clone(),
+        ",",
+        second_json,
+    ])
+    let data = packet_test_replace_one(packet_test_valid_json(), PACKET_TEST_EVIDENCE_JSON, two_objects)
+
+    let packet = packet_test_packet()
+    let items = packet_test_evidence_items()
+    let second = contract.Evidence {
+        evidence_id: "e2",
+        kind: "file",
+        path: "two.go",
+        commit: "abc123",
+        line_start: 1,
+        line_end: 2,
+        source: "repository",
+        content_hash: "evidence-hash",
+        collected_at: "2026-09-05T00:00:00Z",
+        verifier_status: "verified",
+    }
+    items.push(second)
+    packet.evidence = .Some(items)
+    packet_test_assert_decoded(data, packet)
+}
+
+test "decode success keeps empty arrays nonnil" {
+    let data = packet_test_replace_one(
+        packet_test_replace_one(packet_test_valid_json(), "\"outcome\":\"complete\"", "\"outcome\":\"partial\""),
+        packet_test_join(["[", PACKET_TEST_EVIDENCE_JSON.clone(), "]"]),
+        "[]",
+    )
+    let packet = packet_test_packet()
+    packet.outcome = "partial"
+    let empty_evidence: Vec<contract.Evidence> = []
+    packet.evidence = .Some(empty_evidence)
+    packet_test_assert_decoded(data, packet)
+}
+
+test "decode rejects unknown, case-aliased and duplicate field names" {
+    packet_test_assert_field_names("packet", packet_test_valid_json(), [
+        ("packet_id", "\"packet-1\""),
+        ("schema_version", "\"v1\""),
+        ("repo_root", "\"/repo\""),
+        ("head_commit", "\"abc123\""),
+        ("request_id", "\"request-1\""),
+        ("issued_at", "\"2026-09-05T00:00:00Z\""),
+        ("outcome", "\"complete\""),
+        ("freshness", PACKET_TEST_FRESHNESS_JSON.clone()),
+        ("authorization", PACKET_TEST_AUTHORIZATION_JSON.clone()),
+        ("budget", PACKET_TEST_BUDGET_JSON.clone()),
+        ("evidence", packet_test_join(["[", PACKET_TEST_EVIDENCE_JSON.clone(), "]"])),
+        ("degradations", "[]"),
+        ("provenance", PACKET_TEST_PROVENANCE_JSON.clone()),
+        ("packet_hash", "\"producer-hash\""),
+    ])
+    packet_test_assert_field_names("freshness", PACKET_TEST_FRESHNESS_JSON, [
+        ("head_commit", "\"abc123\""),
+        ("head_anchor", "\"abc123\""),
+        ("status", "\"current\""),
+        ("current", "true"),
+        ("is_current", "true"),
+        ("checked_at", "\"2026-09-05T00:00:00Z\""),
+    ])
+    packet_test_assert_field_names("authorization", PACKET_TEST_AUTHORIZATION_JSON, [
+        ("level", "\"autonomous\""),
+        ("reason", "\"verified\""),
+    ])
+    packet_test_assert_field_names("budget", PACKET_TEST_BUDGET_JSON, [
+        ("max_evidence", "10"),
+        ("used_evidence", "1"),
+        ("max_bytes", "1024"),
+        ("used_bytes", "10"),
+    ])
+    packet_test_assert_field_names("evidence[0]", PACKET_TEST_EVIDENCE_JSON, [
+        ("evidence_id", "\"e1\""),
+        ("kind", "\"file\""),
+        ("path", "\"one.go\""),
+        ("commit", "\"abc123\""),
+        ("line_start", "1"),
+        ("line_end", "2"),
+        ("source", "\"repository\""),
+        ("content_hash", "\"evidence-hash\""),
+        ("collected_at", "\"2026-09-05T00:00:00Z\""),
+        ("verifier_status", "\"verified\""),
+    ])
+    packet_test_assert_field_names("provenance", PACKET_TEST_PROVENANCE_JSON, [
+        ("collector", "\"collector\""),
+        ("tool", "\"compat-tool\""),
+        ("version", "\"1\""),
+        ("tool_version", "\"compat-1\""),
+    ])
+}
+
+test "decode rejects escaped duplicate keys and aliases" {
+    let cases: Vec<(str, str, str, str)> = [
+        (
+            "\"packet_id\":",
+            "\"packet_id\":\"other\",\"packet_id\":",
+            "packet_id",
+            "duplicate key",
+        ),
+        (
+            "\"packet_id\":",
+            r#""packet_\u0069d":"other","packet_id":"#,
+            "packet_id",
+            "duplicate key",
+        ),
+        (
+            "\"packet_id\":",
+            r#""packet_id":"other","packet_\u0069d":"#,
+            "packet_id",
+            "duplicate key",
+        ),
+        (
+            "\"content_hash\":",
+            r#""content_\u0068ash":"other","content_hash":"#,
+            "evidence[0].content_hash",
+            "duplicate key",
+        ),
+        (
+            "\"schema_version\":",
+            r#""\u0053chema_version":"#,
+            "packet",
+            "unknown field",
+        ),
+        (
+            "\"schema_version\":",
+            r#""\u017fchema_version":"#,
+            "packet",
+            "unknown field",
+        ),
+        ("\"packet_id\":", "\"PacketID\":", "packet", "unknown field"),
+        ("\"content_hash\":", "\"ContentHash\":", "evidence[0]", "unknown field"),
+    ]
+    for (old, new, field, reason) in cases {
+        let data = packet_test_replace_one(packet_test_valid_json(), old, new)
+        packet_test_assert_rejected(data, field, reason)
+    }
+}
+
+test "decode enforces strict JSON boundaries" {
+    let valid = packet_test_valid_json()
+    let valid_len = valid.len()
+    let cases: Vec<str> = []
+    cases.push("")
+    cases.push(" \n\t")
+    cases.push("null")
+    cases.push("[]")
+    cases.push("\"packet\"")
+    cases.push("1")
+    cases.push("true")
+    cases.push(valid[0..valid_len - 1].clone())
+    cases.push("{\"packet_id")
+    cases.push("{\"packet_id\":\"packet")
+    cases.push("{\"packet_id\":}")
+    cases.push("{\"packet_id\" \"packet-1\"}")
+    cases.push("{packet_id:\"packet-1\"}")
+    cases.push("{\"budget\":{\"max_evidence\":01}}")
+    cases.push("{\"budget\":{\"max_evidence\":+1}}")
+    cases.push(packet_test_join([valid[0..valid_len - 1].clone(), ",}"]))
+    cases.push(packet_test_join([valid.clone(), "{}"]))
+    cases.push(packet_test_join([valid.clone(), "\n", valid.clone()]))
+    cases.push(packet_test_join([valid.clone(), " []"]))
+    cases.push(packet_test_join([valid.clone(), " \"extra\""]))
+    cases.push(packet_test_join([valid.clone(), " 1"]))
+    cases.push(packet_test_join([valid.clone(), " true"]))
+    cases.push(packet_test_join([valid.clone(), " null"]))
+    cases.push(packet_test_join([valid.clone(), " {"]))
+    cases.push(packet_test_join([valid.clone(), " nope"]))
+    cases.push(packet_test_join([valid.clone(), " // comment"]))
+    cases.push("{\"freshness\":{\"head_commit\":[[[[[[[]]]]]]]}}")
+    for data in cases {
+        packet_test_assert_rejected(data, "", "")
+    }
+    let bom = packet_test_bom_prefixed(packet_test_valid_json())
+    packet_test_assert_rejected(bom, "", "")
+    let invalid_utf8 = packet_test_bytes_replaced(packet_test_valid_json(), "producer-hash", 0xff)
+    packet_test_assert_rejected(invalid_utf8, "", "")
+    let control = packet_test_bytes_replaced(packet_test_valid_json(), "producer-hash", 0x00)
+    packet_test_assert_rejected(control, "", "")
+}
+
+test "decode rejects malformed field types" {
+    let integer_failures: Vec<str> = [
+        "null",
+        "\"1\"",
+        "true",
+        "[]",
+        "{}",
+        "1.5",
+        "1.0",
+        "1e0",
+        "9223372036854775808",
+        "-9223372036854775809",
+        "1e9999",
+    ]
+    let int_failures: Vec<str> = ["9223372036854775808"]
+    for value in integer_failures {
+        int_failures.push(value.clone())
+    }
+    let string_invalid: Vec<str> = ["null", "1", "true", "[]", "{}"]
+    let bool_invalid: Vec<str> = ["null", "\"true\"", "0", "1", "[]", "{}"]
+
+    let valid = packet_test_valid_json()
+    packet_test_assert_type_rejections(valid, "packet_id", "\"packet-1\"", string_invalid, "packet_id")
+    packet_test_assert_type_rejections(
+        valid,
+        "freshness",
+        PACKET_TEST_FRESHNESS_JSON.clone(),
+        ["null", "\"current\"", "1", "false", "[]"],
+        "freshness",
+    )
+    packet_test_assert_type_rejections(
+        valid,
+        "authorization",
+        PACKET_TEST_AUTHORIZATION_JSON.clone(),
+        ["null", "\"autonomous\"", "true", "[]"],
+        "authorization",
+    )
+    packet_test_assert_type_rejections(
+        valid,
+        "budget",
+        PACKET_TEST_BUDGET_JSON.clone(),
+        ["null", "1", "false", "[]"],
+        "budget",
+    )
+    packet_test_assert_type_rejections(
+        valid,
+        "provenance",
+        PACKET_TEST_PROVENANCE_JSON.clone(),
+        ["null", "\"collector\"", "true", "[]"],
+        "provenance",
+    )
+    let evidence_array = packet_test_join(["[", PACKET_TEST_EVIDENCE_JSON.clone(), "]"])
+    packet_test_assert_type_rejections(
+        valid,
+        "evidence",
+        evidence_array,
+        ["null", "{}", "\"\"", "false"],
+        "evidence",
+    )
+    packet_test_assert_type_rejections(
+        valid,
+        "degradations",
+        "[]",
+        ["null", "{}", "\"\"", "false"],
+        "degradations",
+    )
+    packet_test_assert_type_rejections(
+        valid,
+        "current",
+        "true",
+        bool_invalid,
+        "freshness.current",
+    )
+    packet_test_assert_type_rejections(
+        valid,
+        "is_current",
+        "true",
+        ["null", "\"false\"", "0", "[]", "{}"],
+        "freshness.is_current",
+    )
+    packet_test_assert_type_rejections(
+        valid,
+        "level",
+        "\"autonomous\"",
+        string_invalid,
+        "authorization.level",
+    )
+    packet_test_assert_type_rejections(valid, "max_evidence", "10", int_failures, "budget.max_evidence")
+    packet_test_assert_type_rejections(
+        valid,
+        "max_bytes",
+        "1024",
+        integer_failures,
+        "budget.max_bytes",
+    )
+    packet_test_assert_type_rejections(
+        valid,
+        "line_start",
+        "1",
+        int_failures,
+        "evidence[0].line_start",
+    )
+    packet_test_assert_type_rejections(
+        valid,
+        "content_hash",
+        "\"evidence-hash\"",
+        string_invalid,
+        "evidence[0].content_hash",
+    )
+
+    for invalid in ["null", "1", "false", "\"\"", "[]"] {
+        let data = packet_test_replace_one(valid, PACKET_TEST_EVIDENCE_JSON, invalid)
+        packet_test_assert_rejected(data, "evidence[0]", "")
+    }
+    for invalid in ["null", "1", "false", "{}", "[]"] {
+        let replacement = packet_test_join(["\"degradations\":[", invalid.clone(), "]"])
+        let data = packet_test_replace_one(valid, "\"degradations\":[]", replacement)
+        packet_test_assert_rejected(data, "degradations[0]", "")
+    }
+}
+
+test "decode preserves Unicode escapes and opaque hashes" {
+    let cases: Vec<(str, str)> = [
+        (r#"" \tSHA256:AbCdEf\n""#, " \tSHA256:AbCdEf\n"),
+        (r#""\u0041b\u0043""#, "AbC"),
+        (r#""hash-\ud83e\udd89""#, "hash-🦉"),
+        (r#""hash-é-�""#, "hash-é-�"),
+        (r#""\\ud800""#, "\\ud800"),
+        (r#""hash-\"\\uDC00""#, "hash-\"\\uDC00"),
+    ]
+    for (wire, want) in cases {
+        let hash_entry = packet_test_join([r#""packet_hash":"#, wire.clone()])
+        let content_entry = packet_test_join([r#""content_hash":"#, wire.clone()])
+        let data = packet_test_replace_one(
+            packet_test_valid_json(),
+            r#""packet_hash":"producer-hash""#,
+            hash_entry,
+        )
+        let data = packet_test_replace_one(
+            data,
+            r#""content_hash":"evidence-hash""#,
+            content_entry,
+        )
+        let packet = packet_test_packet()
+        packet.packet_hash = want.clone()
+        let items = packet_test_evidence_items()
+        items[0].content_hash = want.clone()
+        packet.evidence = .Some(items)
+        packet_test_assert_decoded(data, packet)
+    }
+    let invalid_escapes: Vec<str> = [
+        r#""\ud800""#,
+        r#""\udfff""#,
+        r#""\ud800\u0041""#,
+        r#""\ud800\ud800""#,
+        r#""\udfff\ud800""#,
+        r#""\ud800\\udc00""#,
+        r#""\u12""#,
+        r#""\uXXXX""#,
+    ]
+    for invalid in invalid_escapes {
+        let hash_entry = packet_test_join([r#""packet_hash":"#, invalid.clone()])
+        let data = packet_test_replace_one(
+            packet_test_valid_json(),
+            r#""packet_hash":"producer-hash""#,
+            hash_entry,
+        )
+        packet_test_assert_rejected(data, "", "")
+    }
+}
+
+test "decode enforces the inclusive 1 MiB input limit" {
+    assert MAX_INPUT_BYTES == 1048576
+    let deltas: Vec<i64> = [-1, 0, 1]
+    let base = packet_test_valid_json()
+    for padding in ["whitespace", "utf8"] {
+        for delta in deltas {
+            let size: u64 = if delta < 0 {
+                MAX_INPUT_BYTES - 1
+            } else if delta == 0 {
+                MAX_INPUT_BYTES
+            } else {
+                MAX_INPUT_BYTES + 1
+            }
+            if padding == "whitespace" {
+                let data = packet_test_join([
+                    packet_test_valid_json(),
+                    std.text.repeat(" ", size - base.len()),
+                ])
+                assert data.len() == size
+                if delta > 0 {
+                    packet_test_assert_rejected(data, "packet", "input exceeds 1 MiB")
+                } else {
+                    packet_test_assert_decoded(data, packet_test_packet())
+                }
+            } else {
+                let length = size - base.len() + "producer-hash".len()
+                let hash = packet_test_join([
+                    std.text.repeat("é", length / 2),
+                    std.text.repeat("x", length % 2),
+                ])
+                let data = packet_test_replace_one(packet_test_valid_json(), "producer-hash", hash)
+                assert data.len() == size
+                if delta > 0 {
+                    packet_test_assert_rejected(data, "packet", "input exceeds 1 MiB")
+                } else {
+                    let expected = packet_test_packet()
+                    expected.packet_hash = hash
+                    packet_test_assert_decoded(data, expected)
+                }
+            }
+        }
+    }
+}
+
+test "decode valid contract fixture valid.json" {
+    let data = r#"{
+  "packet_id": "packet-001",
+  "schema_version": "v1",
+  "repo_root": "/workspace/example",
+  "head_commit": "0123456789abcdef0123456789abcdef01234567",
+  "request_id": "request-001",
+  "issued_at": "2026-09-05T12:00:00Z",
+  "outcome": "complete",
+  "freshness": {
+    "head_commit": "0123456789abcdef0123456789abcdef01234567",
+    "status": "current"
+  },
+  "authorization": {
+    "level": "autonomous"
+  },
+  "budget": {
+    "max_evidence": 10,
+    "used_evidence": 1,
+    "max_bytes": 100000,
+    "used_bytes": 512
+  },
+  "evidence": [
+    {
+      "evidence_id": "evidence-001",
+      "kind": "source_span",
+      "path": "internal/example.go",
+      "commit": "0123456789abcdef0123456789abcdef01234567",
+      "line_start": 10,
+      "line_end": 14,
+      "source": "local_repository",
+      "content_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "collected_at": "2026-09-05T12:00:01Z",
+      "verifier_status": "verified"
+    }
+  ],
+  "degradations": [],
+  "provenance": {
+    "collector": "ownscout",
+    "version": "0"
+  },
+  "packet_hash": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+}"#
+    packet_test_assert_contract(data, packet_test_fixture_valid(), false)
+}
+
+test "decode contract fixture invalid-missing-required.json" {
+    let data = r#"{
+  "packet_id": "packet-001",
+  "schema_version": "v1",
+  "repo_root": "/workspace/example",
+  "head_commit": "0123456789abcdef0123456789abcdef01234567",
+  "request_id": "request-001",
+  "issued_at": "2026-09-05T12:00:00Z",
+  "outcome": "no_match",
+  "freshness": {
+    "head_commit": "0123456789abcdef0123456789abcdef01234567",
+    "status": "current"
+  },
+  "authorization": {
+    "level": "autonomous"
+  },
+  "budget": {
+    "max_evidence": 10,
+    "used_evidence": 0,
+    "max_bytes": 100000,
+    "used_bytes": 0
+  },
+  "evidence": [],
+  "degradations": [],
+  "provenance": {
+    "collector": "ownscout"
+  }
+}"#
+    let want = contract.Packet {
+        outcome: "no_match",
+        budget: contract.Budget {
+            max_evidence: 10,
+            used_evidence: 0,
+            max_bytes: 100000,
+            used_bytes: 0,
+        },
+        evidence: packet_test_fixture_empty_evidence(),
+        provenance: contract.Provenance { collector: "ownscout" },
+        packet_hash: "",
+        ..packet_test_fixture_valid()
+    }
+    packet_test_assert_contract(data, want, true)
+}
+
+test "decode contract fixture invalid-schema.json" {
+    let data = r#"{
+  "packet_id": "packet-001",
+  "schema_version": "v2",
+  "repo_root": "/workspace/example",
+  "head_commit": "0123456789abcdef0123456789abcdef01234567",
+  "request_id": "request-001",
+  "issued_at": "2026-09-05T12:00:00Z",
+  "outcome": "no_match",
+  "freshness": {"head_commit": "0123456789abcdef0123456789abcdef01234567", "status": "current"},
+  "authorization": {"level": "autonomous"},
+  "budget": {"max_evidence": 10, "used_evidence": 0, "max_bytes": 100000, "used_bytes": 0},
+  "evidence": [],
+  "degradations": [],
+  "provenance": {"collector": "ownscout"},
+  "packet_hash": "sha256:bbbb"
+}"#
+    let want = contract.Packet {
+        schema_version: "v2",
+        outcome: "no_match",
+        budget: contract.Budget {
+            max_evidence: 10,
+            used_evidence: 0,
+            max_bytes: 100000,
+            used_bytes: 0,
+        },
+        evidence: packet_test_fixture_empty_evidence(),
+        provenance: contract.Provenance { collector: "ownscout" },
+        packet_hash: "sha256:bbbb",
+        ..packet_test_fixture_valid()
+    }
+    packet_test_assert_contract(data, want, true)
+}
+
+test "decode contract fixture invalid-outcome.json" {
+    let data = r#"{
+  "packet_id": "packet-001",
+  "schema_version": "v1",
+  "repo_root": "/workspace/example",
+  "head_commit": "0123456789abcdef0123456789abcdef01234567",
+  "request_id": "request-001",
+  "issued_at": "2026-09-05T12:00:00Z",
+  "outcome": "maybe",
+  "freshness": {"head_commit": "0123456789abcdef0123456789abcdef01234567", "status": "current"},
+  "authorization": {"level": "autonomous"},
+  "budget": {"max_evidence": 10, "used_evidence": 0, "max_bytes": 100000, "used_bytes": 0},
+  "evidence": [],
+  "degradations": [],
+  "provenance": {"collector": "ownscout"},
+  "packet_hash": "sha256:bbbb"
+}"#
+    let want = contract.Packet {
+        outcome: "maybe",
+        budget: contract.Budget {
+            max_evidence: 10,
+            used_evidence: 0,
+            max_bytes: 100000,
+            used_bytes: 0,
+        },
+        evidence: packet_test_fixture_empty_evidence(),
+        provenance: contract.Provenance { collector: "ownscout" },
+        packet_hash: "sha256:bbbb",
+        ..packet_test_fixture_valid()
+    }
+    packet_test_assert_contract(data, want, true)
+}
+
+test "decode contract fixture invalid-freshness.json" {
+    let data = r#"{
+  "packet_id": "packet-001",
+  "schema_version": "v1",
+  "repo_root": "/workspace/example",
+  "head_commit": "0123456789abcdef0123456789abcdef01234567",
+  "request_id": "request-001",
+  "issued_at": "2026-09-05T12:00:00Z",
+  "outcome": "no_match",
+  "freshness": {"head_commit": "fedcba9876543210fedcba9876543210fedcba98", "status": "current"},
+  "authorization": {"level": "autonomous"},
+  "budget": {"max_evidence": 10, "used_evidence": 0, "max_bytes": 100000, "used_bytes": 0},
+  "evidence": [],
+  "degradations": [],
+  "provenance": {"collector": "ownscout"},
+  "packet_hash": "sha256:bbbb"
+}"#
+    let want = contract.Packet {
+        outcome: "no_match",
+        freshness: contract.Freshness {
+            head_commit: "fedcba9876543210fedcba9876543210fedcba98",
+            status: "current",
+        },
+        budget: contract.Budget {
+            max_evidence: 10,
+            used_evidence: 0,
+            max_bytes: 100000,
+            used_bytes: 0,
+        },
+        evidence: packet_test_fixture_empty_evidence(),
+        provenance: contract.Provenance { collector: "ownscout" },
+        packet_hash: "sha256:bbbb",
+        ..packet_test_fixture_valid()
+    }
+    packet_test_assert_contract(data, want, true)
+}
+
+test "decode contract fixture invalid-budget.json" {
+    let data = r#"{
+  "packet_id": "packet-001",
+  "schema_version": "v1",
+  "repo_root": "/workspace/example",
+  "head_commit": "0123456789abcdef0123456789abcdef01234567",
+  "request_id": "request-001",
+  "issued_at": "2026-09-05T12:00:00Z",
+  "outcome": "no_match",
+  "freshness": {"head_commit": "0123456789abcdef0123456789abcdef01234567", "status": "current"},
+  "authorization": {"level": "autonomous"},
+  "budget": {"max_evidence": 1, "used_evidence": 2, "max_bytes": 100, "used_bytes": 101},
+  "evidence": [],
+  "degradations": [],
+  "provenance": {"collector": "ownscout"},
+  "packet_hash": "sha256:bbbb"
+}"#
+    let want = contract.Packet {
+        outcome: "no_match",
+        budget: contract.Budget {
+            max_evidence: 1,
+            used_evidence: 2,
+            max_bytes: 100,
+            used_bytes: 101,
+        },
+        evidence: packet_test_fixture_empty_evidence(),
+        provenance: contract.Provenance { collector: "ownscout" },
+        packet_hash: "sha256:bbbb",
+        ..packet_test_fixture_valid()
+    }
+    packet_test_assert_contract(data, want, true)
+}
+
+test "decode contract fixture invalid-degradations.json" {
+    let data = r#"{
+  "packet_id": "packet-001",
+  "schema_version": "v1",
+  "repo_root": "/workspace/example",
+  "head_commit": "0123456789abcdef0123456789abcdef01234567",
+  "request_id": "request-001",
+  "issued_at": "2026-09-05T12:00:00Z",
+  "outcome": "complete",
+  "freshness": {"head_commit": "0123456789abcdef0123456789abcdef01234567", "status": "current"},
+  "authorization": {"level": "autonomous"},
+  "budget": {"max_evidence": 10, "used_evidence": 1, "max_bytes": 100000, "used_bytes": 512},
+  "evidence": [{
+    "evidence_id": "evidence-001", "kind": "source_span", "path": "internal/example.go",
+    "commit": "0123456789abcdef0123456789abcdef01234567", "line_start": 10, "line_end": 14,
+    "source": "local_repository", "content_hash": "sha256:aaaa", "collected_at": "2026-09-05T12:00:01Z",
+    "verifier_status": "verified"
+  }],
+  "degradations": ["index unavailable"],
+  "provenance": {"collector": "ownscout"},
+  "packet_hash": "sha256:bbbb"
+}"#
+    let evidence = contract.Evidence {
+        content_hash: "sha256:aaaa",
+        ..packet_test_fixture_evidence()
+    }
+    let degradations: Vec<str> = ["index unavailable"]
+    let want = contract.Packet {
+        degradations: .Some(degradations),
+        evidence: packet_test_fixture_with_evidence(evidence),
+        provenance: contract.Provenance { collector: "ownscout" },
+        packet_hash: "sha256:bbbb",
+        ..packet_test_fixture_valid()
+    }
+    packet_test_assert_contract(data, want, true)
+}
+
+test "decode contract fixture invalid-unverified-evidence.json" {
+    let data = r#"{
+  "packet_id": "packet-001",
+  "schema_version": "v1",
+  "repo_root": "/workspace/example",
+  "head_commit": "0123456789abcdef0123456789abcdef01234567",
+  "request_id": "request-001",
+  "issued_at": "2026-09-05T12:00:00Z",
+  "outcome": "complete",
+  "freshness": {"head_commit": "0123456789abcdef0123456789abcdef01234567", "status": "current"},
+  "authorization": {"level": "autonomous"},
+  "budget": {"max_evidence": 10, "used_evidence": 1, "max_bytes": 100000, "used_bytes": 512},
+  "evidence": [{
+    "evidence_id": "evidence-001", "kind": "source_span", "path": "internal/example.go",
+    "commit": "0123456789abcdef0123456789abcdef01234567", "line_start": 10, "line_end": 14,
+    "source": "local_repository", "content_hash": "sha256:aaaa", "collected_at": "2026-09-05T12:00:01Z",
+    "verifier_status": "unverified"
+  }],
+  "degradations": [],
+  "provenance": {"collector": "ownscout"},
+  "packet_hash": "sha256:bbbb"
+}"#
+    let evidence = contract.Evidence {
+        content_hash: "sha256:aaaa",
+        verifier_status: "unverified",
+        ..packet_test_fixture_evidence()
+    }
+    let want = contract.Packet {
+        evidence: packet_test_fixture_with_evidence(evidence),
+        provenance: contract.Provenance { collector: "ownscout" },
+        packet_hash: "sha256:bbbb",
+        ..packet_test_fixture_valid()
+    }
+    packet_test_assert_contract(data, want, true)
+}
+
+test "decode contract fixture invalid-forbidden-autonomy.json" {
+    let data = r#"{
+  "packet_id": "packet-001",
+  "schema_version": "v1",
+  "repo_root": "/workspace/example",
+  "head_commit": "0123456789abcdef0123456789abcdef01234567",
+  "request_id": "request-001",
+  "issued_at": "2026-09-05T12:00:00Z",
+  "outcome": "blocked",
+  "freshness": {"head_commit": "0123456789abcdef0123456789abcdef01234567", "status": "current"},
+  "authorization": {"level": "autonomous"},
+  "budget": {"max_evidence": 10, "used_evidence": 0, "max_bytes": 100000, "used_bytes": 0},
+  "evidence": [],
+  "degradations": [],
+  "provenance": {"collector": "ownscout"},
+  "packet_hash": "sha256:bbbb"
+}"#
+    let want = contract.Packet {
+        outcome: "blocked",
+        budget: contract.Budget {
+            max_evidence: 10,
+            used_evidence: 0,
+            max_bytes: 100000,
+            used_bytes: 0,
+        },
+        evidence: packet_test_fixture_empty_evidence(),
+        provenance: contract.Provenance { collector: "ownscout" },
+        packet_hash: "sha256:bbbb",
+        ..packet_test_fixture_valid()
+    }
+    packet_test_assert_contract(data, want, true)
+}
+
+test "decode contract fixture invalid-evidence.json" {
+    let data = r#"{
+  "packet_id": "packet-001",
+  "schema_version": "v1",
+  "repo_root": "/workspace/example",
+  "head_commit": "0123456789abcdef0123456789abcdef01234567",
+  "request_id": "request-001",
+  "issued_at": "2026-09-05T12:00:00Z",
+  "outcome": "partial",
+  "freshness": {"head_commit": "0123456789abcdef0123456789abcdef01234567", "status": "current"},
+  "authorization": {"level": "bounded"},
+  "budget": {"max_evidence": 10, "used_evidence": 1, "max_bytes": 100000, "used_bytes": 512},
+  "evidence": [{
+    "evidence_id": "", "kind": "source_span", "path": "internal/example.go",
+    "commit": "0123456789abcdef0123456789abcdef01234567", "line_start": 20, "line_end": 10,
+    "source": "local_repository", "content_hash": "sha256:aaaa", "collected_at": "2026-09-05T12:00:01Z",
+    "verifier_status": "not-a-status"
+  }],
+  "degradations": [],
+  "provenance": {"collector": "ownscout"},
+  "packet_hash": "sha256:bbbb"
+}"#
+    let evidence = contract.Evidence {
+        evidence_id: "",
+        line_start: 20,
+        line_end: 10,
+        content_hash: "sha256:aaaa",
+        verifier_status: "not-a-status",
+        ..packet_test_fixture_evidence()
+    }
+    let want = contract.Packet {
+        outcome: "partial",
+        authorization: contract.Authorization { level: "bounded" },
+        evidence: packet_test_fixture_with_evidence(evidence),
+        provenance: contract.Provenance { collector: "ownscout" },
+        packet_hash: "sha256:bbbb",
+        ..packet_test_fixture_valid()
+    }
+    packet_test_assert_contract(data, want, true)
+}
+
+test "decode treats missing fields as contract violations" {
+    let fields: Vec<(str, str)> = [
+        ("packet_id", "\"packet-1\""),
+        ("schema_version", "\"v1\""),
+        ("repo_root", "\"/repo\""),
+        ("head_commit", "\"abc123\""),
+        ("request_id", "\"request-1\""),
+        ("issued_at", "\"2026-09-05T00:00:00Z\""),
+        ("outcome", "\"complete\""),
+        ("freshness", PACKET_TEST_FRESHNESS_JSON.clone()),
+        ("authorization", PACKET_TEST_AUTHORIZATION_JSON.clone()),
+        ("budget", PACKET_TEST_BUDGET_JSON.clone()),
+        ("evidence", packet_test_join(["[", PACKET_TEST_EVIDENCE_JSON.clone(), "]"])),
+        ("degradations", "[]"),
+        ("provenance", PACKET_TEST_PROVENANCE_JSON.clone()),
+        ("packet_hash", "\"producer-hash\""),
+    ]
+    for (name, value) in fields {
+        let entry = packet_test_entry(name, value)
+        let data = packet_test_remove_entry(packet_test_valid_json(), entry)
+        let want = packet_test_without_field(name)
+        packet_test_assert_contract(data, want, true)
+    }
+    packet_test_assert_contract("{}", contract.Packet {}, true)
+    packet_test_assert_contract(
+        "{\"freshness\":{},\"authorization\":{},\"budget\":{},\"provenance\":{}}",
+        contract.Packet {},
+        true,
+    )
+    let evidence_items: Vec<contract.Evidence> = [contract.Evidence {}]
+    let degradations: Vec<str> = [""]
+    let sparse = contract.Packet {
+        evidence: .Some(evidence_items),
+        degradations: .Some(degradations),
+        ..contract.Packet {}
+    }
+    packet_test_assert_contract(
+        "{\"evidence\":[{}],\"degradations\":[\"\"]}",
+        sparse,
+        true,
+    )
+}
+
+test "decode accepts compatibility field spellings" {
+    let freshness_cases: Vec<(str, contract.Freshness)> = [
+        (
+            r#"{"head_anchor":"abc123","status":"current"}"#,
+            contract.Freshness { head_anchor: "abc123", status: "current" },
+        ),
+        (
+            r#"{"head_commit":"abc123","current":true}"#,
+            contract.Freshness { head_commit: "abc123", current: true },
+        ),
+        (
+            r#"{"head_commit":"abc123","is_current":true}"#,
+            contract.Freshness { head_commit: "abc123", is_current: true },
+        ),
+        (
+            r#"{"head_commit":"abc123","status":"current","current":false,"is_current":false}"#,
+            contract.Freshness { head_commit: "abc123", status: "current" },
+        ),
+        (
+            r#"{"head_anchor":"abc123","current":false,"is_current":true}"#,
+            contract.Freshness { head_anchor: "abc123", is_current: true },
+        ),
+        (
+            r#"{"head_commit":"abc123","status":" FRESH "}"#,
+            contract.Freshness { head_commit: "abc123", status: " FRESH " },
+        ),
+    ]
+    for (freshness_json, want_freshness) in freshness_cases {
+        let data = packet_test_replace_one(
+            packet_test_valid_json(),
+            PACKET_TEST_FRESHNESS_JSON,
+            freshness_json,
+        )
+        let packet = packet_test_packet()
+        packet.freshness = want_freshness.clone()
+        packet_test_assert_decoded(data, packet)
+    }
+    let provenance_cases: Vec<(str, contract.Provenance)> = [
+        (
+            r#"{"tool":"legacy-tool","tool_version":"2"}"#,
+            contract.Provenance { tool: "legacy-tool", tool_version: "2" },
+        ),
+        (
+            r#"{"collector":"collector","tool_version":"2"}"#,
+            contract.Provenance { collector: "collector", tool_version: "2" },
+        ),
+        (
+            r#"{"tool":"legacy-tool","version":"2"}"#,
+            contract.Provenance { tool: "legacy-tool", version: "2" },
+        ),
+    ]
+    for (provenance_json, want_provenance) in provenance_cases {
+        let data = packet_test_replace_one(
+            packet_test_valid_json(),
+            PACKET_TEST_PROVENANCE_JSON,
+            provenance_json,
+        )
+        let packet = packet_test_packet()
+        packet.provenance = want_provenance.clone()
+        packet_test_assert_decoded(data, packet)
+    }
+    let conflicting = packet_test_replace_one(
+        packet_test_valid_json(),
+        PACKET_TEST_FRESHNESS_JSON,
+        r#"{"head_commit":"abc123","head_anchor":"other","status":"current","current":true,"is_current":true,"checked_at":"2026-09-05T00:00:00Z"}"#,
+    )
+    let want = packet_test_packet()
+    want.freshness.head_anchor = "other"
+    packet_test_assert_contract(conflicting, want, true)
+}
+
+test "decode keeps integer precision" {
+    let above = packet_test_packet()
+    above.budget.max_bytes = 9007199254740993
+    above.budget.used_bytes = 9007199254740993
+    let above_data = packet_test_replace_one(
+        packet_test_valid_json(),
+        PACKET_TEST_BUDGET_JSON,
+        r#"{"max_evidence":10,"used_evidence":1,"max_bytes":9007199254740993,"used_bytes":9007199254740993}"#,
+    )
+    packet_test_assert_decoded(above_data, above)
+
+    let max_value: i64 = 9223372036854775807
+    let maximum = packet_test_packet()
+    maximum.budget.max_evidence = max_value
+    maximum.budget.used_evidence = max_value
+    maximum.budget.max_bytes = max_value
+    maximum.budget.used_bytes = max_value
+    let maximum_items = packet_test_evidence_items()
+    maximum_items[0].line_start = max_value
+    maximum_items[0].line_end = max_value
+    maximum.evidence = .Some(maximum_items)
+    let maximum_data = packet_test_replace_one(
+        packet_test_replace_one(
+            packet_test_valid_json(),
+            PACKET_TEST_BUDGET_JSON,
+            r#"{"max_evidence":9223372036854775807,"used_evidence":9223372036854775807,"max_bytes":9223372036854775807,"used_bytes":9223372036854775807}"#,
+        ),
+        PACKET_TEST_EVIDENCE_JSON,
+        r#"{"evidence_id":"e1","kind":"file","path":"one.go","commit":"abc123","line_start":9223372036854775807,"line_end":9223372036854775807,"source":"repository","content_hash":"evidence-hash","collected_at":"2026-09-05T00:00:00Z","verifier_status":"verified"}"#,
+    )
+    packet_test_assert_decoded(maximum_data, maximum)
+
+    let min_value: i64 = -9223372036854775807 - 1
+    let minimum = packet_test_packet()
+    minimum.budget.max_evidence = min_value
+    minimum.budget.used_evidence = min_value
+    minimum.budget.max_bytes = min_value
+    minimum.budget.used_bytes = min_value
+    let minimum_items = packet_test_evidence_items()
+    minimum_items[0].line_start = min_value
+    minimum_items[0].line_end = min_value
+    minimum.evidence = .Some(minimum_items)
+    let minimum_data = packet_test_replace_one(
+        packet_test_replace_one(
+            packet_test_valid_json(),
+            PACKET_TEST_BUDGET_JSON,
+            r#"{"max_evidence":-9223372036854775808,"used_evidence":-9223372036854775808,"max_bytes":-9223372036854775808,"used_bytes":-9223372036854775808}"#,
+        ),
+        PACKET_TEST_EVIDENCE_JSON,
+        r#"{"evidence_id":"e1","kind":"file","path":"one.go","commit":"abc123","line_start":-9223372036854775808,"line_end":-9223372036854775808,"source":"repository","content_hash":"evidence-hash","collected_at":"2026-09-05T00:00:00Z","verifier_status":"verified"}"#,
+    )
+    packet_test_assert_contract(minimum_data, minimum, true)
+
+    let negative_zero = packet_test_replace_one(
+        packet_test_valid_json(),
+        "\"used_bytes\":10",
+        "\"used_bytes\":-0",
+    )
+    let zero_packet = packet_test_packet()
+    zero_packet.budget.used_bytes = 0
+    packet_test_assert_decoded(negative_zero, zero_packet)
+}
+
+test "decode errors do not retain untrusted values" {
+    let secret = "untrusted-secret-marker"
+    let cases: Vec<str> = [
+        r#"{"untrusted-secret-marker":true}"#,
+        r#"{"budget":{"max_bytes":"untrusted-secret-marker"}}"#,
+        r#"{"evidence":[{"untrusted-secret-marker":true}]}"#,
+        r#"{"packet_hash":"untrusted-secret-marker" untrusted-secret-marker}"#,
+        r#"{} untrusted-secret-marker"#,
+    ]
+    for data in cases {
+        let failure = packet_test_try_decode(data)
+        match failure {
+            .Some(err) => {
+                assert !err.field.contains(secret)
+                assert !err.reason.contains(secret)
+                assert !DecodeError.text(err).contains(secret)
+            }
+            .None => assert false,
+        }
+        let decoded = decode_valid(data)
+        assert decoded.failed_decode()
+        assert decoded.violations.len() == 1
+        if decoded.violations.len() == 1 {
+            assert !decoded.violations[0].rule.contains(secret)
+            assert !decoded.violations[0].field.contains(secret)
+            assert !decoded.violations[0].message.contains(secret)
+        }
+    }
+}
+
+test "decode error text and failed decode predicate" {
+    let e = DecodeError { field: "packet", reason: "invalid JSON" }
+    assert DecodeError.text(e) == "nodepacket: packet: invalid JSON"
+    let good = decode_valid(packet_test_valid_json())
+    assert !good.failed_decode()
+    let contract_bad = decode_valid(b"{}")
+    assert !contract_bad.failed_decode()
+    let wire_bad = decode_valid(b"null")
+    assert wire_bad.failed_decode()
+    assert wire_bad.violations.len() == 1
+    if wire_bad.violations.len() == 1 {
+        assert wire_bad.violations[0].rule == RULE_DECODE
+        assert wire_bad.violations[0].field == "packet"
+        assert wire_bad.violations[0].message == "nodepacket: packet: expected object"
+    }
+}

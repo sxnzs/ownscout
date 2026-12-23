@@ -1,0 +1,153 @@
+// Go encoding/json rendering of a packet-v1 document.
+namespace contract
+
+/// Renders `p` as Go's encoding/json renders a contract.Packet.
+pub fn packet_json(p: Packet) -> str {
+    let out = ""
+    out.push("{\"packet_id\":")
+    gojson.push_string(mut out, p.packet_id)
+    out.push(",\"schema_version\":")
+    gojson.push_string(mut out, p.schema_version)
+    out.push(",\"repo_root\":")
+    gojson.push_string(mut out, p.repo_root)
+    out.push(",\"head_commit\":")
+    gojson.push_string(mut out, p.head_commit)
+    out.push(",\"request_id\":")
+    gojson.push_string(mut out, p.request_id)
+    out.push(",\"issued_at\":")
+    gojson.push_string(mut out, p.issued_at)
+    out.push(",\"outcome\":")
+    gojson.push_string(mut out, p.outcome)
+    out.push(",\"freshness\":")
+    contract_json_freshness(mut out, p.freshness)
+    out.push(",\"authorization\":")
+    contract_json_authorization(mut out, p.authorization)
+    out.push(",\"budget\":")
+    contract_json_budget(mut out, p.budget)
+    out.push(",\"evidence\":")
+    if p.evidence is .Some(items) {
+        out.push("[")
+        for i in 0..items.len() {
+            if i > 0 {
+                out.push(",")
+            }
+            contract_json_evidence(mut out, items[i])
+        }
+        out.push("]")
+    } else {
+        out.push("null")
+    }
+    out.push(",\"degradations\":")
+    if p.degradations is .Some(items) {
+        gojson.push_strings(mut out, items)
+    } else {
+        out.push("null")
+    }
+    out.push(",\"provenance\":")
+    contract_json_provenance(mut out, p.provenance)
+    out.push(",\"packet_hash\":")
+    gojson.push_string(mut out, p.packet_hash)
+    out.push("}")
+    out
+}
+
+priv fn contract_json_freshness(mut out: str, f: Freshness) {
+    out.push("{\"head_commit\":")
+    gojson.push_string(mut out, f.head_commit)
+    contract_json_optional(mut out, "head_anchor", f.head_anchor)
+    contract_json_optional(mut out, "status", f.status)
+    if f.current {
+        out.push(",\"current\":true")
+    }
+    if f.is_current {
+        out.push(",\"is_current\":true")
+    }
+    contract_json_optional(mut out, "checked_at", f.checked_at)
+    out.push("}")
+}
+
+priv fn contract_json_authorization(mut out: str, a: Authorization) {
+    out.push("{\"level\":")
+    gojson.push_string(mut out, a.level)
+    contract_json_optional(mut out, "reason", a.reason)
+    out.push("}")
+}
+
+priv fn contract_json_budget(mut out: str, b: Budget) {
+    out.push("{\"max_evidence\":")
+    std.text.push_i64(mut out, b.max_evidence)
+    out.push(",\"used_evidence\":")
+    std.text.push_i64(mut out, b.used_evidence)
+    out.push(",\"max_bytes\":")
+    std.text.push_i64(mut out, b.max_bytes)
+    out.push(",\"used_bytes\":")
+    std.text.push_i64(mut out, b.used_bytes)
+    out.push("}")
+}
+
+priv fn contract_json_evidence(mut out: str, e: Evidence) {
+    out.push("{\"evidence_id\":")
+    gojson.push_string(mut out, e.evidence_id)
+    out.push(",\"kind\":")
+    gojson.push_string(mut out, e.kind)
+    out.push(",\"path\":")
+    gojson.push_string(mut out, e.path)
+    out.push(",\"commit\":")
+    gojson.push_string(mut out, e.commit)
+    out.push(",\"line_start\":")
+    std.text.push_i64(mut out, e.line_start)
+    out.push(",\"line_end\":")
+    std.text.push_i64(mut out, e.line_end)
+    out.push(",\"source\":")
+    gojson.push_string(mut out, e.source)
+    out.push(",\"content_hash\":")
+    gojson.push_string(mut out, e.content_hash)
+    out.push(",\"collected_at\":")
+    gojson.push_string(mut out, e.collected_at)
+    out.push(",\"verifier_status\":")
+    gojson.push_string(mut out, e.verifier_status)
+    out.push("}")
+}
+
+priv fn contract_json_provenance(mut out: str, p: Provenance) {
+    out.push("{")
+    let wrote = false
+    if p.collector != "" {
+        wrote = true
+        out.push("\"collector\":")
+        gojson.push_string(mut out, p.collector)
+    }
+    if p.tool != "" {
+        if wrote {
+            out.push(",")
+        }
+        wrote = true
+        out.push("\"tool\":")
+        gojson.push_string(mut out, p.tool)
+    }
+    if p.version != "" {
+        if wrote {
+            out.push(",")
+        }
+        wrote = true
+        out.push("\"version\":")
+        gojson.push_string(mut out, p.version)
+    }
+    if p.tool_version != "" {
+        if wrote {
+            out.push(",")
+        }
+        out.push("\"tool_version\":")
+        gojson.push_string(mut out, p.tool_version)
+    }
+    out.push("}")
+}
+
+priv fn contract_json_optional(mut out: str, name: str, value: str) {
+    if value != "" {
+        out.push(",")
+        gojson.push_string(mut out, name)
+        out.push(":")
+        gojson.push_string(mut out, value)
+    }
+}

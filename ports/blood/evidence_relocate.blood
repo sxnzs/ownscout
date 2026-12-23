@@ -1,0 +1,153 @@
+// Anchor re-resolution: finds where recorded evidence content moved inside a file.
+namespace evidence
+
+priv const RELOCATE_BYTE_BUDGET: u64 = 8 << 20
+
+@derive(Copy, Eq)
+priv enum RelocateOutcome {
+    Moved { line_start: u64, line_end: u64, shift: i64 }
+    Absent
+    BudgetSpent
+}
+
+priv fn relocate_extent(line_start: i64, line_end: i64) -> i64 {
+    line_end.wrapping_sub(line_start).wrapping_add(1)
+}
+
+priv fn relocate_probe(
+    data: [u8],
+    starts: Vec<u64>,
+    candidate: u64,
+    extent: u64,
+    cited_start: i64,
+    expected: str,
+    valid_starts: u64,
+    mut used: u64,
+    mut probes: u64,
+) -> Option<RelocateOutcome> {
+    let last_line = candidate + extent - 1
+    let cost = content_end(data, starts, last_line) - starts[candidate - 1] + extent
+    if cost > RELOCATE_BYTE_BUDGET - used {
+        if probes == valid_starts {
+            return .Some(RelocateOutcome.Absent)
+        }
+        return .Some(RelocateOutcome.BudgetSpent)
+    }
+    used += cost
+    probes += 1
+    if window_hash(data, starts, candidate, last_line) == expected {
+        return .Some(RelocateOutcome.Moved {
+            line_start: candidate
+            line_end: last_line
+            shift: candidate.to_i64().wrapping_sub(cited_start)
+        })
+    }
+    .None
+}
+
+priv fn relocate_resolve(
+    data: [u8],
+    starts: Vec<u64>,
+    total_lines: u64,
+    line_start: i64,
+    line_end: i64,
+    expected: str,
+) -> RelocateOutcome {
+    let extent = relocate_extent(line_start, line_end)
+    if extent < 1 {
+        return .Absent
+    }
+    let line_count = if total_lines > starts.len() { starts.len() } else { total_lines }
+    let extent_u = extent.to_u64()
+    if line_count < extent_u {
+        return .Absent
+    }
+    let valid_starts = line_count - extent_u + 1
+    let origin = if line_start < 1 {
+        1
+    } else {
+        let cited = line_start.to_u64()
+        if cited > valid_starts { valid_starts } else { cited }
+    }
+    let remaining = valid_starts - origin + 1
+    let stop = if origin > remaining { origin } else { remaining }
+    let used: u64 = 0
+    let probes: u64 = 0
+    let distance: u64 = 0
+    while distance < stop {
+        if distance < origin {
+            let low = origin - distance
+            if relocate_probe(
+                data,
+                starts,
+                low,
+                extent_u,
+                line_start,
+                expected,
+                valid_starts,
+                mut used,
+                mut probes,
+            ) is .Some(result) {
+                return result
+            }
+        }
+        if distance > 0 && distance <= valid_starts - origin {
+            let high = origin + distance
+            if relocate_probe(
+                data,
+                starts,
+                high,
+                extent_u,
+                line_start,
+                expected,
+                valid_starts,
+                mut used,
+                mut probes,
+            ) is .Some(result) {
+                return result
+            }
+        }
+        distance += 1
+    }
+    if probes == valid_starts { .Absent } else { .BudgetSpent }
+}
+
+/// Renders the relocation diagnostic appended to a failed evidence message.
+pub fn relocation_clause(
+    data: [u8],
+    total_lines: u64,
+    line_start: i64,
+    line_end: i64,
+    expected: str,
+) -> str {
+    if relocate_extent(line_start, line_end) < 1 {
+        return ""
+    }
+    let outcome = relocate_resolve(
+        data,
+        line_starts(data),
+        total_lines,
+        line_start,
+        line_end,
+        expected,
+    )
+    match outcome {
+        .Moved { line_start: matched_start, line_end: matched_end, shift } => {
+            let text: str = "; content relocates to lines "
+            text.push_u64(matched_start)
+            text.push("-")
+            text.push_u64(matched_end)
+            text.push(" (shift ")
+            if shift < 0 {
+                text.push_i64(shift)
+            } else {
+                text.push("+")
+                text.push_i64(shift)
+            }
+            text.push("; nearest matching window)")
+            text
+        },
+        .Absent => "; content not found elsewhere in this file",
+        .BudgetSpent => "; relocation search stopped after its byte budget",
+    }
+}

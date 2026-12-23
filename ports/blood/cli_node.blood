@@ -1,0 +1,210 @@
+// The node verify command: validation, evaluation, ledger append and close.
+namespace cli
+
+priv fn cli_node_error(summary: str, detail: str, next: str) -> Outcome {
+    command_error("node verify", summary, detail, next)
+}
+
+priv fn cli_node_ledger_full() -> Outcome {
+    command_error(
+        "node verify",
+        "ledger is full",
+        "ledger exceeds ${ledger.MAX_LEDGER_SIZE} bytes",
+        "Archive the full ledger aside (mv) and rerun to start a fresh chain; audit archives with ownscout ledger verify.",
+    )
+}
+
+priv fn cli_node_result_details(results: Vec<node.NodeVerdict>) -> Vec<str> {
+    let details: Vec<str> = Vec.with_capacity<str>(results.len())
+    for item in results {
+        let detail = "node ${gotext.quote(item.node_id)}: ${item.status.text()}"
+        if item.reason != "" {
+            detail.push(" (${item.reason})")
+        }
+        details.push(detail)
+    }
+    details
+}
+
+priv fn cli_node_run_with_store(
+    mut store: ledger.Store,
+    cwd: str,
+    repo_root: str,
+    packet: contract.Packet,
+    env: node.Envelope,
+    binding: str,
+    envelope_bytes: Vec<u8>,
+    relocate: bool,
+) -> Outcome needs { std.os.Libc } {
+    let report = try {
+        evidence.verify_packet(cwd, repo_root, packet, relocate)?
+    } catch {
+        fault.Failed { text } => return cli_node_error(
+            "repository could not be checked",
+            text,
+            "Provide a readable repository directory with --repo <dir>.",
+        ),
+    }
+
+    let evaluation = node.evaluate_envelope(env, packet, binding, report)
+    let ledger_results: Vec<ledger.NodeResult> =
+        Vec.with_capacity<ledger.NodeResult>(evaluation.results.len())
+    for item in evaluation.results {
+        ledger_results.push(ledger.NodeResult {
+            node_id: item.node_id.clone(),
+            status: item.status.text(),
+            reason: item.reason.clone(),
+        })
+    }
+
+    let envelope_hash = std.enc.hex_32(std.crypto.sha256(envelope_bytes))
+    try {
+        let _ = ledger.append(
+            mut store,
+            envelope_hash,
+            binding,
+            VERSION,
+            ledger_results,
+        )?
+        ()
+    } catch {
+        ledger.Fault.Full => return cli_node_ledger_full(),
+        ledger.Fault.Invalid(_) | ledger.Fault.Io(_) => return cli_node_error(
+            "ledger append failed",
+            "node results could not be appended",
+            "Check the ledger and try again; no result was consumed.",
+        ),
+    }
+
+    let details = cli_node_result_details(evaluation.results)
+    if !evaluation.ok {
+        if relocate {
+            let issues = cli_packet_evidence_issues(report)
+            for issue in move issues {
+                details.push(issue)
+            }
+        }
+        return Outcome {
+            command: "node verify",
+            ok: false,
+            summary: "node evaluation failed",
+            details: details,
+            next_action: "Refresh or correct the failed evidence, then run node verification again.",
+            code: 1,
+        }
+    }
+    Outcome {
+        command: "node verify",
+        ok: true,
+        summary: "all nodes are evidence_current",
+        details: details,
+        next_action: "The node envelope is recorded and ready for its declared workflow.",
+        code: 0,
+    }
+}
+
+/// Verifies one node envelope against fresh evidence, appending its results to the ledger.
+priv fn cli_node_verify(flags: Flags, cwd: str) -> Outcome needs { std.os.Libc } {
+    let packet_path = flags.value("--packet")
+    let packet_bytes = try {
+        gofs.read_bounded(packet_path, "packet", nodepacket.MAX_INPUT_BYTES)?
+    } catch {
+        fault.Failed { text } => return cli_node_error(
+            "packet could not be loaded",
+            text,
+            "Provide a readable packet file with --packet <file>.",
+        ),
+    }
+    let envelope_path = flags.value("--envelope")
+    let envelope_bytes = try {
+        gofs.read_bounded(envelope_path, "envelope", nodepacket.MAX_INPUT_BYTES)?
+    } catch {
+        fault.Failed { text } => return cli_node_error(
+            "envelope could not be loaded",
+            text,
+            "Provide a readable envelope file with --envelope <file>.",
+        ),
+    }
+
+    let decoded = nodepacket.decode_valid(packet_bytes)
+    if decoded.violations.len() != 0 {
+        if decoded.failed_decode() {
+            return cli_node_error(
+                "packet could not be decoded",
+                "strict packet decoding failed",
+                "Provide one valid packet-v1 JSON object with --packet <file>.",
+            )
+        }
+        return Outcome {
+            command: "node verify",
+            ok: false,
+            summary: "packet contract failed (${decoded.violations.len()} violation(s))",
+            details: cli_packet_violation_details(decoded.violations),
+            next_action: "Fix the packet contract, then run node verification again.",
+            code: 2,
+        }
+    }
+    let env = try {
+        node.parse_envelope(envelope_bytes)?
+    } catch {
+        fault.Failed { .. } => return cli_node_error(
+            "envelope could not be parsed",
+            "strict envelope parsing failed",
+            "Provide one valid node-envelope-v1 JSON object with --envelope <file>.",
+        ),
+    }
+    let packet = decoded.packet
+    let binding = node.canonical_packet_binding(packet)
+    try {
+        let _ = node.validate_envelope(env, packet, binding)?
+        ()
+    } catch {
+        fault.Failed { .. } => return cli_node_error(
+            "envelope validation failed",
+            "node-envelope-v1 validation failed",
+            "Fix the envelope binding or graph, then run node verification again.",
+        ),
+    }
+    let repo_root = flags.value("--repo")
+    try {
+        let _ = evidence.resolve_root(cwd, repo_root)?
+        ()
+    } catch {
+        fault.Failed { text } => return cli_node_error(
+            "repository could not be checked",
+            text,
+            "Provide a readable repository directory with --repo <dir>.",
+        ),
+    }
+    let ledger_path = flags.value("--ledger")
+    let store = try {
+        ledger.open(cwd, ledger_path, repo_root)?
+    } catch {
+        ledger.Fault.Full => return cli_node_ledger_full(),
+        ledger.Fault.Invalid(_) | ledger.Fault.Io(_) => return cli_node_error(
+            "ledger could not be opened",
+            "ledger open failed",
+            "Provide a writable ledger path outside the repository and try again.",
+        ),
+    }
+    let result = cli_node_run_with_store(
+        mut store,
+        cwd,
+        repo_root,
+        packet,
+        env,
+        binding,
+        envelope_bytes,
+        flags.is_set("--relocate"),
+    )
+    try {
+        ledger.close(move store)?
+    } catch {
+        ledger.Fault.Full | ledger.Fault.Invalid(_) | ledger.Fault.Io(_) => return cli_node_error(
+            "ledger could not be closed",
+            "ledger close failed",
+            "Check the ledger path and try again.",
+        ),
+    }
+    result
+}

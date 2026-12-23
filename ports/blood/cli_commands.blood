@@ -1,0 +1,296 @@
+// The command table and every help and usage text derived from it.
+namespace cli
+
+/// Which handler runs a command.
+@derive(Copy, Eq)
+pub enum Handler {
+    Doctor,
+    Version,
+    ContractValidate,
+    EvidenceVerify,
+    LedgerVerify,
+    LedgerRotate,
+    NodeBind,
+    NodeVerify,
+    GoOnly,
+}
+
+/// A runnable subcommand.
+pub struct Leaf {
+    pub name: str
+    pub usage: str
+    pub body: str
+    pub valued: Vec<str>
+    pub switches: Vec<str>
+    pub required: Vec<str>
+    pub missing: str
+    pub handler: Handler
+}
+
+/// A top-level command and its subcommands.
+pub struct Group {
+    pub name: str
+    pub summary: str
+    pub usage: str
+    pub direct: Option<Handler>
+    pub default_leaf: Option<Leaf>
+    pub leaves: Vec<Leaf>
+}
+
+/// The one table that says what commands exist.
+pub fn commands() -> Vec<Group> {
+    let groups: Vec<Group> = []
+    groups.push(Group {
+        name: "doctor",
+        summary: "Checks that the local CLI is ready.\n\nNext action: run this command without additional arguments.",
+        usage: "ownscout doctor",
+        direct: .Some(.Doctor),
+        default_leaf: .None,
+        leaves: [],
+    })
+    groups.push(Group {
+        name: "version",
+        summary: "Prints the OwnScout version.",
+        usage: "ownscout version",
+        direct: .Some(.Version),
+        default_leaf: .None,
+        leaves: [],
+    })
+    groups.push(Group {
+        name: "context",
+        summary: "Builds verified, budgeted Go context slices from a working tree.\n\nNext action: provide --repo and a question or symbol with --query.",
+        usage: "",
+        direct: .None,
+        default_leaf: .Some(Leaf {
+            name: "",
+            usage: "ownscout context --repo <dir> --query <question> [--limit N] [--budget-bytes N] [--tests] [--cache] [--with-packet] [--json]",
+            body: "Ranks Go declarations by a question or identifier and returns verified excerpts with expand references. Requires Git, bfd and bgrep on PATH.",
+            valued: ["--repo", "--query", "--limit", "--budget-bytes"],
+            switches: ["--tests", "--cache", "--with-packet"],
+            required: ["--repo", "--query"],
+            missing: "both --repo <dir> and --query <question> are required",
+            handler: .GoOnly,
+        }),
+        leaves: [Leaf {
+            name: "expand",
+            usage: "ownscout context expand --repo <dir> --ref <ref> [--budget-bytes N] [--with-packet] [--json]",
+            body: "Expands one reference from context to its full declaration after checking the whole file is unchanged.",
+            valued: ["--repo", "--ref", "--budget-bytes"],
+            switches: ["--with-packet"],
+            required: ["--repo", "--ref"],
+            missing: "both --repo <dir> and --ref <ref> are required",
+            handler: .GoOnly,
+        }],
+    })
+    groups.push(Group {
+        name: "collect",
+        summary: "Collects verified literal search hits into a packet-v1 document.\n\nNext action: provide --repo and a single-line literal with --query.",
+        usage: "",
+        direct: .None,
+        default_leaf: .Some(Leaf {
+            name: "",
+            usage: "ownscout collect --repo <dir> --query <literal> [--ext <ext>] [--limit N] [--json]",
+            body: "Searches a Git working-tree root with bfd and bgrep, hashes each matching line, rechecks it, and emits one verified packet-v1 JSON document on stdout.",
+            valued: ["--repo", "--query", "--ext", "--limit"],
+            switches: ["--json"],
+            required: ["--repo", "--query"],
+            missing: "both --repo <dir> and --query <literal> are required",
+            handler: .GoOnly,
+        }),
+        leaves: [],
+    })
+    groups.push(Group {
+        name: "contract",
+        summary: "Validates packet structure and outcome rules.",
+        usage: "",
+        direct: .None,
+        default_leaf: .None,
+        leaves: [Leaf {
+            name: "validate",
+            usage: "ownscout contract validate --packet <file> [--json]",
+            body: "Reads and validates one JSON packet without printing its contents.\n\nNext action: provide --packet with a readable packet file.",
+            valued: ["--packet"],
+            switches: [],
+            required: ["--packet"],
+            missing: "missing required --packet <file>",
+            handler: .ContractValidate,
+        }],
+    })
+    groups.push(Group {
+        name: "evidence",
+        summary: "Verifies packet evidence spans against a local repository.",
+        usage: "",
+        direct: .None,
+        default_leaf: .None,
+        leaves: [Leaf {
+            name: "verify",
+            usage: "ownscout evidence verify --repo <dir> --packet <file> [--relocate] [--json]",
+            body: "Validates the packet, then checks each evidence span locally. With --relocate, a failed span is also searched for the recorded content fingerprint and the failure names where that content now lives.\n\nNext action: provide both paths and rerun.",
+            valued: ["--repo", "--packet"],
+            switches: ["--relocate"],
+            required: ["--repo", "--packet"],
+            missing: "both --repo <dir> and --packet <file> are required",
+            handler: .EvidenceVerify,
+        }],
+    })
+    groups.push(Group {
+        name: "ledger",
+        summary: "Audits or archives an append-only ledger.",
+        usage: "",
+        direct: .None,
+        default_leaf: .None,
+        leaves: [
+            Leaf {
+                name: "verify",
+                usage: "ownscout ledger verify --ledger <file> [--json]",
+                body: "Replays the SHA-256 ledger chain without opening or modifying it.\n\nNext action: provide --ledger with a readable ledger file.",
+                valued: ["--ledger"],
+                switches: [],
+                required: ["--ledger"],
+                missing: "",
+                handler: .LedgerVerify,
+            },
+            Leaf {
+                name: "rotate",
+                usage: "ownscout ledger rotate --ledger <file> [--json]",
+                body: "Audits the chain, then renames the ledger to <file>.<tip8> so the next verification starts a fresh chain.\n\nNext action: provide --ledger with a readable, non-empty ledger file.",
+                valued: ["--ledger"],
+                switches: [],
+                required: ["--ledger"],
+                missing: "",
+                handler: .LedgerRotate,
+            },
+        ],
+    })
+    groups.push(Group {
+        name: "node",
+        summary: "Binds packets or verifies a node-envelope-v1 graph against fresh repository evidence.",
+        usage: "",
+        direct: .None,
+        default_leaf: .None,
+        leaves: [
+            Leaf {
+                name: "bind",
+                usage: "ownscout node bind --packet <file> [--json]",
+                body: "Computes the canonical packet binding for a strictly decoded packet.\n\nNext action: provide --packet with a readable packet file.",
+                valued: ["--packet"],
+                switches: [],
+                required: ["--packet"],
+                missing: "",
+                handler: .NodeBind,
+            },
+            Leaf {
+                name: "verify",
+                usage: "ownscout node verify --repo <dir> --packet <file> --envelope <file> --ledger <file> [--relocate] [--json]",
+                body: "Strictly validates the packet and node-envelope-v1 graph, verifies fresh evidence, evaluates in deterministic graph order, and appends every result once. With --relocate, failed evidence details include matching locations when available.\n\nNext action: provide all four paths and rerun.",
+                valued: ["--repo", "--packet", "--envelope", "--ledger"],
+                switches: ["--relocate"],
+                required: ["--repo", "--packet", "--envelope", "--ledger"],
+                missing: "",
+                handler: .NodeVerify,
+            },
+        ],
+    })
+    groups
+}
+
+/// The usage lines a group lists in help and root usage.
+priv fn group_usage_lines(g: Group) -> Vec<str> {
+    let lines: Vec<str> = []
+    if g.direct is .Some(_) {
+        lines.push(g.usage.clone())
+    } else {
+        if g.default_leaf is .Some(leaf) {
+            lines.push(leaf.usage.clone())
+        }
+        for l in g.leaves {
+            lines.push(l.usage.clone())
+        }
+    }
+    lines
+}
+
+/// The root usage text, without its trailing newline.
+pub fn root_usage() -> str {
+    let out = "OwnScout — verified local context and evidence\n\nUsage:"
+    for g in commands() {
+        for line in group_usage_lines(g) {
+            out.push("\n  ")
+            out.push(line)
+        }
+    }
+    out.push("\n\nUse \"ownscout <command> --help\" for command details.")
+    out
+}
+
+/// The help text a group prints when asked for help.
+pub fn Group.help_text(g: Group) -> str {
+    let joined = std.text.join(group_usage_lines(g), "\n       ")
+    "Usage: ${joined}\n\n${g.summary}"
+}
+
+/// The help text a leaf prints when asked for help.
+pub fn Leaf.help_text(l: Leaf) -> str {
+    "Usage: ${l.usage}\n\n${l.body}"
+}
+
+/// The leaf a group names, if it has one.
+pub fn Group.find_leaf(g: Group, name: str) -> Option<Leaf> {
+    for l in g.leaves {
+        if l.name == name {
+            return .Some(l.clone())
+        }
+    }
+    .None
+}
+
+/// The group a name selects, if any.
+pub fn find_group(name: str) -> Option<Group> {
+    for g in commands() {
+        if g.name == name {
+            return .Some(g.clone())
+        }
+    }
+    .None
+}
+
+/// The text `writeHelp` prints for args, final newline included.
+pub fn help_for(args: Vec<str>) -> str {
+    let text = root_usage()
+    if args.len() > 0 {
+        if find_group(args[0]) is .Some(g) {
+            text = g.help_text()
+            if args.len() >= 2 {
+                if g.find_leaf(args[1]) is .Some(l) {
+                    text = l.help_text()
+                }
+            }
+        }
+    }
+    "${text}\n"
+}
+
+/// What the program prints when no command is given.
+pub fn no_command_text() -> str {
+    "error: a command is required\n\n${root_usage()}\n\nNext action: run 'ownscout --help'.\n"
+}
+
+/// What the program prints for the doctor command.
+pub fn doctor_text() -> str {
+    "OwnScout doctor: ok\n\nChecks:\n  ✓ CLI is available\n  ✓ local-only mode\n  ✓ repository mutation disabled\n\nNext action: run a contract validation or evidence verification.\n"
+}
+
+/// What the program prints for the version command.
+pub fn version_text() -> str {
+    "ownscout ${VERSION}\n"
+}
+
+/// Prefixes a noun with "a" or "an" for its first letter.
+pub fn with_article(noun: str) -> str {
+    let c = noun.byte(0)
+    if c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' {
+        "an $noun"
+    } else {
+        "a $noun"
+    }
+}

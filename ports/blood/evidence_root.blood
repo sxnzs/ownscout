@@ -1,0 +1,30 @@
+// Repository root resolution for evidence verification.
+namespace evidence
+
+/// Resolves repo_root against cwd, follows symlinks, and requires a directory.
+pub fn resolve_root(cwd: str, repo_root: str) -> str needs { std.os.Libc } fails { fault.Failed } {
+    if repo_root == "" {
+        fail fault.Failed { text: "repository root is empty" }
+    }
+    let root = gofs.abs(cwd, repo_root)
+    let resolved = try {
+        gofs.eval_symlinks(root)?
+    } catch {
+        fault.Failed { text } => fail fault.Failed {
+            text: "resolve repository root ${gotext.quote(repo_root)}: ${text}",
+        },
+    }
+    let info = try {
+        gofs.stat(resolved)?
+    } catch {
+        gofs.PathError { code, .. } => fail fault.Failed {
+            text: "repository ${gotext.quote(repo_root)}: stat ${resolved}: ${gofs.errno_text(code)}",
+        },
+    }
+    if !info.is_dir() {
+        fail fault.Failed {
+            text: "repository ${gotext.quote(repo_root)} is not a directory",
+        }
+    }
+    gofs.clean(resolved)
+}

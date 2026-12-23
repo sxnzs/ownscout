@@ -1,0 +1,150 @@
+// Tests for ledger path resolution and symlink rejection.
+namespace ledger
+
+priv fn ledger_path_test_repo_error(cwd: str, path: str) -> str needs { std.os.Libc } {
+    try {
+        let _ = resolve_repo_root(cwd, path)?
+        "no error"
+    } catch {
+        fault.Failed { text } => text.clone(),
+    }
+}
+
+priv fn ledger_path_test_ancestor_error(path: str) -> str needs { std.os.Libc } {
+    try {
+        reject_symlink_ancestors(path)?
+        "no error"
+    } catch {
+        fault.Failed { text } => text.clone(),
+    }
+}
+
+priv fn ledger_path_test_inside_error(ledger_path: str, repo_path: str) -> str needs { std.os.Libc } {
+    try {
+        reject_inside_repo(ledger_path, repo_path)?
+        "no error"
+    } catch {
+        fault.Failed { text } => text.clone(),
+    }
+}
+
+priv fn ledger_path_test_resolve_error(path: str) -> str needs { std.os.Libc } {
+    try {
+        let _ = resolve_ledger_path(path)?
+        "no error"
+    } catch {
+        fault.Failed { text } => text.clone(),
+    }
+}
+
+test "ledger path resolves repository roots against cwd and links" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("ledger-root")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let cwd = temp.path()
+        let repo = temp.join("repo")?
+        std.sys.Fs.create_dir(repo)?
+        let link_repo = temp.join("linkrepo")?
+        std.os.symlink("repo", link_repo)?
+
+        assert resolve_repo_root(cwd, "repo")? == repo
+        assert resolve_repo_root(cwd, repo)? == repo
+        assert resolve_repo_root(cwd, "repo/../repo")? == repo
+        assert resolve_repo_root(cwd, ".")? == gofs.clean(cwd)
+        assert resolve_repo_root(cwd, "linkrepo")? == repo
+    }
+}
+
+test "ledger path rejects missing and non-directory repository roots" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("ledger-badroot")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let cwd = temp.path()
+        assert ledger_path_test_repo_error(cwd, "missing") ==
+            "resolve repository path \"missing\": lstat ${cwd}/missing: no such file or directory"
+
+        let file = temp.join("file")?
+        std.sys.write_text(file, "x")?
+        assert ledger_path_test_repo_error(cwd, "file") == "repository path \"file\" is not a directory"
+
+        let loop_link = temp.join("loop")?
+        std.os.symlink("loop", loop_link)?
+        assert ledger_path_test_repo_error(cwd, "loop") ==
+            "resolve repository path \"loop\": EvalSymlinks: too many links"
+    }
+}
+
+test "ledger path rejects symlink ancestors and skips missing components" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("ledger-anc")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let real = temp.join("real")?
+        std.sys.Fs.create_dir(real)?
+        assert ledger_path_test_ancestor_error("${real}/ledger") == "no error"
+        assert ledger_path_test_ancestor_error("${temp.path()}/missing/ledger") == "no error"
+
+        let link = temp.join("link")?
+        std.os.symlink("real", link)?
+        let through = "${link}/ledger"
+        assert ledger_path_test_ancestor_error(through) ==
+            "ledger path \"${through}\" has symlink ancestor \"${link}\""
+
+        let final = temp.join("final")?
+        std.os.symlink("real/target", final)?
+        assert ledger_path_test_ancestor_error(final) ==
+            "ledger path \"${final}\" has symlink ancestor \"${final}\""
+
+        let plain = temp.join("plain")?
+        std.sys.write_text(plain, "x")?
+        let child = "${plain}/child"
+        assert ledger_path_test_ancestor_error(child) ==
+            "inspect ledger path ancestor \"${child}\": lstat ${child}: not a directory"
+    }
+}
+
+test "ledger path rejects ledgers inside the repository" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("ledger-repo")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let repo = temp.join("repo")?
+        let sibling = temp.join("repo2")?
+        std.sys.Fs.create_dir(repo)?
+        std.sys.Fs.create_dir(sibling)?
+        let inside = "${repo}/ledger"
+        assert ledger_path_test_inside_error(inside, repo) ==
+            "ledger path \"${inside}\" is inside repository \"${repo}\""
+        assert ledger_path_test_inside_error(repo, repo) ==
+            "ledger path \"${repo}\" is inside repository \"${repo}\""
+        assert ledger_path_test_inside_error("${sibling}/ledger", repo) == "no error"
+        assert ledger_path_test_inside_error("${temp.path()}/ledger", repo) == "no error"
+
+        assert ledger_path_test_inside_error(inside, "repo") ==
+            "compare ledger and repository paths: Rel: can't make ${inside} relative to repo"
+    }
+}
+
+test "ledger path resolves the parent and keeps the final component" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("ledger-res")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let real = temp.join("real")?
+        std.sys.Fs.create_dir(real)?
+        let link = temp.join("link")?
+        std.os.symlink("real", link)?
+
+        assert resolve_ledger_path("${link}/ledger")? == "${real}/ledger"
+
+        let target = temp.join("target")?
+        std.sys.write_text(target, "x")?
+        let final = "${real}/final"
+        std.os.symlink(target, final)?
+        assert resolve_ledger_path(final)? == final
+
+        assert resolve_ledger_path("ledger")? == "ledger"
+
+        let missing = temp.join("missing")?
+        let child = "${missing}/ledger"
+        assert ledger_path_test_resolve_error(child) ==
+            "resolve ledger path \"${child}\": lstat ${missing}: no such file or directory"
+    }
+}

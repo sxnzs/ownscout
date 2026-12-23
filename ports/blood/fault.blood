@@ -1,0 +1,7 @@
+// The one error type for failures whose exact text reaches the user.
+namespace fault
+
+/// A failure described by the text the reference prints for it.
+pub struct Failed {
+    pub text: str
+}

@@ -1,0 +1,169 @@
+// Read-only ledger audits and locked rotation to the content-addressed archive.
+namespace ledger
+
+/// The summary of a rotated ledger and the path it was archived to.
+pub struct Rotation {
+    pub summary: Summary
+    pub archive: str
+}
+
+/// Audits a ledger file without locking, creating, or modifying it.
+pub fn verify(cwd: str, path: str) -> Summary needs { std.os.Libc } fails { Fault } {
+    let ledger_path = gofs.abs(cwd, path)
+    let info: gofs.Info = try {
+        gofs.lstat(ledger_path)?
+    } catch {
+        gofs.PathError { op, path: failed_path, code } => fail Fault.Io(
+            "read ledger ${gotext.quote(ledger_path)}: ${op} ${failed_path}: ${gofs.errno_text(code)}",
+        ),
+    }
+    if !info.is_regular() {
+        fail Fault.Io("read ledger ${gotext.quote(ledger_path)}: not a regular file")
+    }
+    let fd: std.os.Fd = try {
+        std.os.open(ledger_path, std.os.O_RDONLY, 0u32)?
+    } catch {
+        std.os.Errno { code } => fail Fault.Io(
+            "read ledger ${gotext.quote(ledger_path)}: open ${ledger_path}: ${gofs.errno_text(code)}",
+        ),
+    }
+    let outcome: LedgerAuditReadOutcome = try {
+        LedgerAuditReadOutcome.Done(gofs.read_upto(fd, ledger_path, MAX_LEDGER_SIZE + 1)?)
+    } catch {
+        gofs.PathError { op, path: failed_path, code } => LedgerAuditReadOutcome.Failed(
+            gofs.PathError { op: op.clone(), path: failed_path.clone(), code },
+        ),
+    }
+    let close_code: i32 = try {
+        std.os.close(move fd)?;
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    }
+    match move outcome {
+        LedgerAuditReadOutcome.Failed(e) => fail Fault.Io(
+            "read ledger ${gotext.quote(ledger_path)}: ${e.text()}",
+        ),
+        LedgerAuditReadOutcome.Done(data) => {
+            if close_code != 0 {
+                fail Fault.Io(
+                    "read ledger ${gotext.quote(ledger_path)}: close ${ledger_path}: ${gofs.errno_text(close_code)}",
+                )
+            }
+            if data.len() > MAX_LEDGER_SIZE {
+                fail Fault.Io(
+                    "read ledger ${gotext.quote(ledger_path)}: ledger exceeds ${MAX_LEDGER_SIZE} bytes",
+                )
+            }
+            let chain = try {
+                validate_ledger(data.view_of())?
+            } catch {
+                fault.Failed { text } => fail Fault.Invalid(
+                    "validate ledger ${gotext.quote(ledger_path)}: ${text}",
+                ),
+            }
+            Summary { records: chain.records, tip: chain.tip }
+        },
+    }
+}
+
+/// Audits a ledger under the append lock and renames it to `<path>.<tip8>`.
+pub fn rotate(cwd: str, path: str) -> Rotation needs { std.os.Libc } fails { Fault } {
+    let ledger_path = gofs.abs(cwd, path)
+    try {
+        reject_symlink_ancestors(ledger_path)?
+    } catch {
+        fault.Failed { text } => fail Fault.Io(text),
+    }
+    let info: gofs.Info = try {
+        gofs.lstat(ledger_path)?
+    } catch {
+        gofs.PathError { op, path: failed_path, code } => fail Fault.Io(
+            "read ledger ${gotext.quote(ledger_path)}: ${op} ${failed_path}: ${gofs.errno_text(code)}",
+        ),
+    }
+    if !info.is_regular() {
+        fail Fault.Io("read ledger ${gotext.quote(ledger_path)}: not a regular file")
+    }
+    let fd: std.os.Fd = try {
+        std.os.open(ledger_path, std.os.O_RDWR | std.os.o_nofollow(), 0o600u32)?
+    } catch {
+        std.os.Errno { code } => fail Fault.Io(
+            "open ledger ${gotext.quote(ledger_path)}: open ${ledger_path}: ${gofs.errno_text(code)}",
+        ),
+    }
+    defer std.os.close_quiet(move fd)
+    let raw: i32 = fd.borrow().raw_fd()
+    try {
+        let _ = std.os.Libc.flock(raw, std.os.LOCK_EX | std.os.LOCK_NB)?
+    } catch {
+        std.os.Errno { code } => fail Fault.Io(
+            "lock ledger ${gotext.quote(ledger_path)}: ${gofs.errno_text(code)}",
+        ),
+    }
+    defer ledger_audit_unlock_quiet(raw)
+    let data: Vec<u8> = try {
+        gofs.read_upto(fd, ledger_path, MAX_LEDGER_SIZE + 1)?
+    } catch {
+        gofs.PathError { op, path: failed_path, code } => fail Fault.Io(
+            "read ledger ${gotext.quote(ledger_path)}: ${op} ${failed_path}: ${gofs.errno_text(code)}",
+        ),
+    }
+    if data.len() > MAX_LEDGER_SIZE {
+        fail Fault.Io(
+            "read ledger ${gotext.quote(ledger_path)}: ledger exceeds ${MAX_LEDGER_SIZE} bytes",
+        )
+    }
+    let chain = try {
+        validate_ledger(data.view_of())?
+    } catch {
+        fault.Failed { text } => fail Fault.Invalid(
+            "validate ledger ${gotext.quote(ledger_path)}: ${text}",
+        ),
+    }
+    if chain.records == 0 {
+        fail Fault.Io("ledger ${gotext.quote(ledger_path)} is empty")
+    }
+    let archive_path = "${ledger_path}.${chain.tip[0..8]}"
+    let exists: bool = try {
+        let _ = gofs.lstat(archive_path)?
+        true
+    } catch {
+        gofs.PathError { code, .. } => {
+            if code == std.os.ENOENT {
+                false
+            } else {
+                let e = gofs.PathError { op: "lstat", path: archive_path.clone(), code }
+                fail Fault.Io("inspect archive ${gotext.quote(archive_path)}: ${e.text()}")
+            }
+        },
+    }
+    if exists {
+        fail Fault.Io("archive ${gotext.quote(archive_path)} already exists")
+    }
+    try {
+        std.os.rename(ledger_path, archive_path)?
+    } catch {
+        std.os.Errno { code } => fail Fault.Io(
+            "rename ledger ${gotext.quote(ledger_path)}: rename ${ledger_path} ${archive_path}: ${gofs.errno_text(code)}",
+        ),
+    }
+    Rotation {
+        summary: Summary { records: chain.records, tip: chain.tip },
+        archive: archive_path,
+    }
+}
+
+priv enum LedgerAuditReadOutcome {
+    Done(Vec<u8>)
+    Failed(gofs.PathError)
+}
+
+priv fn ledger_audit_unlock_quiet(raw: i32) -> i32 needs { std.os.Libc } {
+    try {
+        let _ = std.os.Libc.flock(raw, std.os.LOCK_UN)?
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    }
+}

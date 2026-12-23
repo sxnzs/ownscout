@@ -1,0 +1,30 @@
+// Checks ASCII-name case folding against Go's strings.EqualFold.
+namespace gotext
+
+test "equal_fold_ascii matches ASCII case variants" {
+    assert equal_fold_ascii("schema_version", "schema_version")
+    assert equal_fold_ascii("SCHEMA_VERSION", "schema_version")
+    assert equal_fold_ascii("Schema_Version", "schema_version")
+    assert equal_fold_ascii("schema_version", "SCHEMA_VERSION")
+    assert !equal_fold_ascii("schema_version", "schema_versions")
+    assert !equal_fold_ascii("schema", "schema_version")
+    assert !equal_fold_ascii("schema-version", "schema_version")
+}
+
+test "equal_fold_ascii folds long s and Kelvin sign" {
+    assert equal_fold_ascii("ſequence", "sequence")
+    assert equal_fold_ascii("ſequence", "SEQUENCE")
+    assert equal_fold_ascii("ſtatus", "status")
+    assert equal_fold_ascii("Kind", "kind")
+    assert equal_fold_ascii("Kind", "KIND")
+    assert !equal_fold_ascii("ſequence", "ſequence2")
+    assert !equal_fold_ascii("ſequence", "xequence")
+}
+
+test "equal_fold_ascii rejects other non-ASCII letters" {
+    assert !equal_fold_ascii("é", "e")
+    assert !equal_fold_ascii("É", "e")
+    assert !equal_fold_ascii("ſequence", "sequencé")
+    assert equal_fold_ascii("", "")
+    assert !equal_fold_ascii("", "a")
+}

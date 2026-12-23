@@ -1,0 +1,70 @@
+// Tests for Go's filepath.EvalSymlinks walk.
+namespace gofs
+
+priv fn gofs_links_test_error(path: str) -> str needs { std.os.Libc } {
+    try {
+        let _ = eval_symlinks(path)?
+        "no error"
+    } catch {
+        fault.Failed { text } => text.clone(),
+    }
+}
+
+test "eval symlinks resolves plain relative and absolute links" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("gofs-eval")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.join("real")?
+        std.sys.Fs.create_dir(dir)?
+        let notes = "${dir}/notes.txt"
+        std.sys.write_text(notes, "alpha\n")?
+
+        assert eval_symlinks(dir)? == dir
+        assert eval_symlinks(notes)? == notes
+        assert eval_symlinks("${dir}/../real/notes.txt")? == notes
+        assert eval_symlinks("${dir}/./notes.txt")? == notes
+
+        let relative = temp.join("relative")?
+        std.os.symlink("real/notes.txt", relative)?
+        assert eval_symlinks(relative)? == notes
+
+        let absolute = temp.join("absolute")?
+        std.os.symlink(notes, absolute)?
+        assert eval_symlinks(absolute)? == notes
+
+        let chain = temp.join("chain")?
+        std.os.symlink("relative", chain)?
+        assert eval_symlinks(chain)? == notes
+
+        let link_dir = temp.join("linkdir")?
+        std.os.symlink(dir, link_dir)?
+        assert eval_symlinks("${link_dir}/notes.txt")? == notes
+    }
+}
+
+test "eval symlinks reports missing paths and non-directories like Go" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("gofs-evalerr")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let missing = temp.join("missing")?
+        assert gofs_links_test_error(missing) == "lstat ${missing}: no such file or directory"
+
+        let plain = temp.join("plain")?
+        std.sys.write_text(plain, "x")?
+        assert gofs_links_test_error("${plain}/child") == "not a directory"
+
+        let dangling = temp.join("dangling")?
+        std.os.symlink("gone", dangling)?
+        assert gofs_links_test_error(dangling) == "lstat ${temp.path()}/gone: no such file or directory"
+    }
+}
+
+test "eval symlinks stops a loop after 255 links" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("gofs-eval")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let loop_link = temp.join("loop")?
+        std.os.symlink("loop", loop_link)?
+        assert gofs_links_test_error(loop_link) == "EvalSymlinks: too many links"
+    }
+}

@@ -1,0 +1,148 @@
+// Top-level command dispatch, help, usage failures and result replies.
+namespace cli
+
+/// The text one CLI run prints and the exit code it returns.
+pub struct Reply {
+    pub text: str
+    pub code: u8
+}
+
+/// Runs one command line from cwd and returns its output and exit code.
+pub fn dispatch(args: Vec<str>, cwd: str) -> Reply needs { std.os.Libc } {
+    if args.len() == 0 {
+        return Reply { text: no_command_text(), code: 2 }
+    }
+    if has_help(args) {
+        return Reply { text: help_for(args), code: 0 }
+    }
+    if find_group(args[0]) is .Some(group) {
+        let rest = std.slice.to_vec(args[1..])
+        return cli_run_group(group, rest, cwd)
+    }
+    let message = "unknown command '"
+    message.push(args[0])
+    message.push("'")
+    Reply { text: usage_text(message, "ownscout --help"), code: 2 }
+}
+
+priv fn cli_run_group(group: Group, args: Vec<str>, cwd: str) -> Reply needs { std.os.Libc } {
+    let help_ref = "ownscout ${group.name} --help"
+    if group.direct is .Some(handler) {
+        if args.len() != 0 {
+            return Reply {
+                text: usage_text("${group.name} does not accept arguments", help_ref),
+                code: 2,
+            }
+        }
+        if handler == .Doctor {
+            return Reply { text: doctor_text(), code: 0 }
+        }
+        if handler == .Version {
+            return Reply { text: version_text(), code: 0 }
+        }
+        return Reply {
+            text: usage_text("${group.name} is not a runnable direct command", help_ref),
+            code: 2,
+        }
+    }
+    if group.default_leaf is .Some(leaf) {
+        if args.len() > 0 && group.find_leaf(args[0]) is .Some(named) {
+            let leaf_args = std.slice.to_vec(args[1..])
+            return cli_run_leaf(group.name, named, leaf_args, cwd)
+        }
+        return cli_run_leaf(group.name, leaf, args, cwd)
+    }
+    if args.len() == 0 {
+        let message = "${with_article(group.name)} subcommand is required"
+        return Reply { text: usage_result(message, help_ref, false), code: 2 }
+    }
+    if group.find_leaf(args[0]) is .Some(leaf) {
+        let leaf_args = std.slice.to_vec(args[1..])
+        return cli_run_leaf(group.name, leaf, leaf_args, cwd)
+    }
+    let message = "unknown ${group.name} subcommand '"
+    message.push(args[0])
+    message.push("'")
+    Reply { text: usage_result(message, help_ref, has_json(args)), code: 2 }
+}
+
+priv fn cli_run_leaf(
+    group_name: str,
+    leaf: Leaf,
+    args: Vec<str>,
+    cwd: str,
+) -> Reply needs { std.os.Libc } {
+    let help_ref = if leaf.name == "" {
+        "ownscout ${group_name} --help"
+    } else {
+        "ownscout ${group_name} ${leaf.name} --help"
+    }
+    let flags = try {
+        parse_flags(args, leaf.valued, leaf.switches)?
+    } catch {
+        fault.Failed { text } => return Reply {
+            text: usage_result(text, help_ref, has_json(args)),
+            code: 2,
+        },
+    }
+    for name in leaf.required {
+        if !flags.is_set(name) {
+            let message = if leaf.missing == "" {
+                "missing required ${name} value"
+            } else {
+                leaf.missing.clone()
+            }
+            return Reply { text: usage_result(message, help_ref, flags.json), code: 2 }
+        }
+    }
+    let outcome = cli_run_handler_outcome(leaf.handler, flags, group_name, leaf.name, cwd)
+    cli_run_reply(outcome, flags.json)
+}
+
+priv fn cli_run_handler_outcome(
+    handler: Handler,
+    flags: Flags,
+    group_name: str,
+    leaf_name: str,
+    cwd: str,
+) -> Outcome needs { std.os.Libc } {
+    match handler {
+        .ContractValidate => cli_packet_contract_validate(flags),
+        .EvidenceVerify => cli_packet_evidence_verify(flags, cwd),
+        .LedgerVerify => cli_ledger_verify(flags, cwd),
+        .LedgerRotate => cli_ledger_rotate(flags, cwd),
+        .NodeBind => cli_packet_node_bind(flags),
+        .NodeVerify => cli_node_verify(flags, cwd),
+        .GoOnly => cli_run_go_only(group_name, leaf_name),
+        .Doctor => command_error(
+            "doctor",
+            "doctor is a top-level command",
+            "doctor cannot run as a subcommand",
+            "Run 'ownscout doctor'.",
+        ),
+        .Version => command_error(
+            "version",
+            "version is a top-level command",
+            "version cannot run as a subcommand",
+            "Run 'ownscout version'.",
+        ),
+    }
+}
+
+priv fn cli_run_go_only(group_name: str, leaf_name: str) -> Outcome {
+    let command = if leaf_name == "" {
+        group_name.clone()
+    } else {
+        "${group_name} ${leaf_name}"
+    }
+    command_error(
+        command,
+        "command is not available in this port",
+        "context and collect run only in the Go build of OwnScout",
+        "Run the Go build of OwnScout for context and collect.",
+    )
+}
+
+priv fn cli_run_reply(outcome: Outcome, json: bool) -> Reply {
+    Reply { text: render(outcome, json), code: outcome.code }
+}

@@ -1,0 +1,129 @@
+// Packet evidence verification and its relocation diagnostic clauses.
+namespace evidence
+
+/// Verifies each evidence span in a packet against the repository working tree.
+pub fn verify_packet(
+    cwd: str,
+    repo_root: str,
+    packet: contract.Packet,
+    relocate: bool,
+) -> Report needs { std.os.Libc } fails { fault.Failed } {
+    let root = resolve_root(cwd, repo_root)?
+    let capacity: u64 = if packet.evidence is .Some(items) { items.len() } else { 0 }
+    let report = Report {
+        repo_root: root.clone(),
+        ok: true,
+        results: Vec.with_capacity<Verification>(capacity),
+    }
+    if packet.evidence is .Some(items) {
+        for i in 0..items.len() {
+            let result = verify_one(root, items[i], relocate)
+            if result.status is .Verified {
+                report.verified_count += 1
+            } else if result.status is .Failed {
+                report.failed_count += 1
+            } else {
+                report.skipped_count += 1
+            }
+            report.results.push(move result)
+        }
+    }
+    report.ok = report.failed_count == 0 && report.skipped_count == 0
+    report
+}
+
+priv fn verify_one(root: str, item: contract.Evidence, relocate: bool) -> Verification needs { std.os.Libc } {
+    let result = Verification {
+        evidence_id: item.evidence_id.clone(),
+        path: item.path.clone(),
+        status: Status.Failed,
+        expected_hash: item.content_hash.clone(),
+        line_start: item.line_start,
+        line_end: item.line_end,
+    }
+
+    let path = try {
+        safe_evidence_path(root, item.path)?
+    } catch {
+        fault.Failed { text } => {
+            result.message = text.clone()
+            return result
+        },
+    }
+    let data = try {
+        read_regular_file(path)?
+    } catch {
+        fault.Failed { text } => {
+            result.message = text.clone()
+            return result
+        },
+    }
+
+    let lines = count_lines(data)
+    if item.line_start < 1 || item.line_end < item.line_start || item.line_end > lines.to_i64() {
+        let message: str = "invalid line range "
+        message.push_i64(item.line_start)
+        message.push("-")
+        message.push_i64(item.line_end)
+        message.push(" for ")
+        message.push_u64(lines)
+        message.push(" line(s)")
+        message.push(location_clause(
+            data,
+            lines,
+            item.line_start,
+            item.line_end,
+            item.content_hash,
+            relocate,
+        ))
+        result.message = message
+        return result
+    }
+
+    let expected = try {
+        expected_hash(item.content_hash)?
+    } catch {
+        fault.Failed { text } => {
+            result.message = text.clone()
+            return result
+        },
+    }
+
+    result.actual_hash = hash_selected_lines(data, item.line_start.to_u64(), item.line_end.to_u64())
+    if result.actual_hash != expected {
+        let message: str = "content hash mismatch: expected ${item.content_hash}, got ${result.actual_hash}"
+        message.push(location_clause(
+            data,
+            lines,
+            item.line_start,
+            item.line_end,
+            item.content_hash,
+            relocate,
+        ))
+        result.message = message
+        return result
+    }
+    result.status = Status.Verified
+    result
+}
+
+priv fn location_clause(
+    data: [u8],
+    total_lines: u64,
+    line_start: i64,
+    line_end: i64,
+    content_hash: str,
+    relocate: bool,
+) -> str {
+    if !relocate {
+        return ""
+    }
+    let expected = try {
+        expected_hash(content_hash)?
+    } catch {
+        fault.Failed { .. } => {
+            return ""
+        },
+    }
+    relocation_clause(data, total_lines, line_start, line_end, expected)
+}

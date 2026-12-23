@@ -1,0 +1,130 @@
+// Go strconv quoting and printability for gotext.
+namespace gotext
+
+/// Go's %q for a string, with the surrounding double quotes.
+pub fn quote(s: str) -> str {
+    let out = "\""
+    for c in s.chars() {
+        quote_append_escaped(mut out, c, '"')
+    }
+    out.push("\"")
+    out
+}
+
+/// Go's quoted character, with single quotes.
+pub fn quote_rune(code: u32) -> str {
+    let valid = if code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) { 0xfffd } else { code }
+    let out = "'"
+    quote_append_escaped(mut out, valid, '\'')
+    out.push("'")
+    out
+}
+
+/// The byte at `at`, the way Go's JSON decoder names an offending character: one byte, read as Latin-1.
+pub fn quote_byte_at(data: [u8], at: u64) -> str {
+    quote_rune(data[at].to_u32())
+}
+
+/// Reports whether a code point is printable under Go's strconv.IsPrint.
+pub fn is_print(code: u32) -> bool {
+    if code <= 0xff {
+        if 0x20 <= code && code <= 0x7e {
+            return true
+        }
+        if 0xa1 <= code && code <= 0xff {
+            return code != 0xad
+        }
+        return false
+    }
+    if code < 0x10000 {
+        let rr = code.to_u16()
+        let i = quote_lower_bound16(QUOTE_PRINT16, rr)
+        if i >= QUOTE_PRINT16.len() {
+            return false
+        }
+        let pair = i - i % 2
+        if rr < QUOTE_PRINT16[pair] || QUOTE_PRINT16[pair + 1] < rr {
+            return false
+        }
+        let j = quote_lower_bound16(QUOTE_NOT_PRINT16, rr)
+        return j >= QUOTE_NOT_PRINT16.len() || QUOTE_NOT_PRINT16[j] != rr
+    }
+    let i = quote_lower_bound32(QUOTE_PRINT32, code)
+    if i >= QUOTE_PRINT32.len() {
+        return false
+    }
+    let pair = i - i % 2
+    if code < QUOTE_PRINT32[pair] || QUOTE_PRINT32[pair + 1] < code {
+        return false
+    }
+    if code >= 0x20000 {
+        return true
+    }
+    let offset = (code - 0x10000).to_u16()
+    let j = quote_lower_bound16(QUOTE_NOT_PRINT32, offset)
+    return j >= QUOTE_NOT_PRINT32.len() || QUOTE_NOT_PRINT32[j] != offset
+}
+
+priv fn quote_append_escaped(mut out: str, code: u32, mark: u8) {
+    if code == mark || code == '\\' {
+        out.push("\\")
+        out.push_scalar(code)
+        return
+    }
+    if is_print(code) {
+        out.push_scalar(code)
+        return
+    }
+    if code == 0x07 {
+        out.push("\\a")
+    } else if code == 0x08 {
+        out.push("\\b")
+    } else if code == 0x0c {
+        out.push("\\f")
+    } else if code == 0x0a {
+        out.push("\\n")
+    } else if code == 0x0d {
+        out.push("\\r")
+    } else if code == 0x09 {
+        out.push("\\t")
+    } else if code == 0x0b {
+        out.push("\\v")
+    } else if code < 0x20 || code == 0x7f {
+        out.push("\\x")
+        out.push_hex_u64(code.to_u64(), 2)
+    } else if code < 0x10000 {
+        out.push("\\u")
+        out.push_hex_u64(code.to_u64(), 4)
+    } else {
+        out.push("\\U")
+        out.push_hex_u64(code.to_u64(), 8)
+    }
+}
+
+priv fn quote_lower_bound16(values: [u16], needle: u16) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = values.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if values[mid] < needle {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn quote_lower_bound32(values: [u32], needle: u32) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = values.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if values[mid] < needle {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}

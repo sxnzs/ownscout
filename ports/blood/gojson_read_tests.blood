@@ -1,0 +1,320 @@
+// Tests for the Go-compatible JSON token decoder.
+namespace gojson
+
+priv fn show_token(t: Token) -> str {
+    match t {
+        .Open(c) => if c == '{' { "open:{" } else { "open:[" }
+        .Close(c) => if c == '}' { "close:}" } else { "close:]" }
+        .Text(s) => "text:${gotext.quote(s)}"
+        .Number(n) => "number:$n"
+        .Bool(b) => if b { "bool:true" } else { "bool:false" }
+        .Null => "null"
+    }
+}
+
+priv fn tokens_text(data: [u8]) -> str {
+    let d = Decoder.new(data)
+    let parts: Vec<str> = []
+    let running = true
+    while running {
+        let step = try {
+            let t = d.token()?
+            if d.at_end() {
+                running = false
+            }
+            show_token(t)
+        } catch {
+            fault.Failed { text } => {
+                running = false
+                "error:$text"
+            }
+        }
+        parts.push(step)
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn decode_error(data: [u8]) -> str {
+    let d = Decoder.new(data)
+    let result = "no error"
+    let running = true
+    while running {
+        let outcome = try {
+            let _ = d.token()?
+            if d.at_end() {
+                running = false
+            }
+            ""
+        } catch {
+            fault.Failed { text } => {
+                running = false
+                text
+            }
+        }
+        if outcome.len() > 0 {
+            result = outcome
+        }
+    }
+    result
+}
+
+priv fn token_error(data: [u8]) -> str {
+    let d = Decoder.new(data)
+    try {
+        let _ = d.token()?
+        "no error"
+    } catch {
+        fault.Failed { text } => text
+    }
+}
+
+priv fn text_value(data: [u8]) -> str {
+    let d = Decoder.new(data)
+    try {
+        match d.token()? {
+            .Text(s) => s
+            _ => "<not text>"
+        }
+    } catch {
+        fault.Failed { text } => "<error:$text>"
+    }
+}
+
+test "tokens cover nested values and whitespace" {
+    assert tokens_text(" \n\t {\"a\": [1, true, false, null, \"x\"]}\r\n ")
+        == "open:{ text:\"a\" open:[ number:1 bool:true bool:false null text:\"x\" close:] close:}"
+    assert tokens_text("{}") == "open:{ close:}"
+    assert tokens_text("[]") == "open:[ close:]"
+    assert tokens_text("[[],[{}]]") == "open:[ open:[ close:] open:[ open:{ close:} close:] close:]"
+    assert tokens_text("true false null 1 \"x\"") == "bool:true bool:false null number:1 text:\"x\""
+}
+
+test "escaped object keys decode like Go" {
+    assert tokens_text("{\"packet_\\u0069d\":1}") == "open:{ text:\"packet_id\" number:1 close:}"
+    assert tokens_text("{\"node_\\u0069d\":\"a\"}") == "open:{ text:\"node_id\" text:\"a\" close:}"
+}
+
+test "numbers keep their original spelling" {
+    assert tokens_text("[0,-0,1,-123,0.5,1e2,1E+2,-1.5e-3]")
+        == "open:[ number:0 number:-0 number:1 number:-123 number:0.5 number:1e2 number:1E+2 number:-1.5e-3 close:]"
+}
+
+test "more sees elements and stops at closing delimiters" {
+    let d = Decoder.new("[1, 2]")
+    assert d.more()
+    let t = d.token()?
+    assert show_token(t) == "open:["
+    assert d.more()
+    assert show_token(d.token()?) == "number:1"
+    assert d.more()
+    assert show_token(d.token()?) == "number:2"
+    assert !d.more()
+    assert show_token(d.token()?) == "close:]"
+    assert d.at_end()
+    let e = Decoder.new("{\"a\":1}")
+    assert show_token(e.token()?) == "open:{"
+    assert e.more()
+    assert show_token(e.token()?) == "text:\"a\""
+    assert show_token(e.token()?) == "number:1"
+    assert !e.more()
+    assert show_token(e.token()?) == "close:}"
+    assert e.at_end()
+    let empty = Decoder.new("[]")
+    assert show_token(empty.token()?) == "open:["
+    assert !empty.more()
+    assert show_token(empty.token()?) == "close:]"
+}
+
+test "more and at_end follow Go decoder positions" {
+    let d = Decoder.new(" {\"a\": [1, 2]} ")
+    assert d.more()
+    assert show_token(d.token()?) == "open:{"
+    assert d.more()
+    assert show_token(d.token()?) == "text:\"a\""
+    assert show_token(d.token()?) == "open:["
+    assert d.more()
+    assert show_token(d.token()?) == "number:1"
+    assert d.more()
+    assert show_token(d.token()?) == "number:2"
+    assert !d.more()
+    assert show_token(d.token()?) == "close:]"
+    assert !d.more()
+    assert show_token(d.token()?) == "close:}"
+    assert d.at_end()
+    assert token_error("{}   ") == "no error"
+    let trailing = Decoder.new("true x")
+    assert show_token(trailing.token()?) == "bool:true"
+    assert !trailing.at_end()
+    assert token_error(" \n\t") == "EOF"
+}
+
+test "open container at end of input gives EOF on the next token" {
+    let d = Decoder.new("{")
+    assert show_token(d.token()?) == "open:{"
+    assert !d.more()
+    let got = try { d.token()?; "no error" } catch { fault.Failed { text } => text }
+    assert got == "EOF"
+}
+
+test "comma and colon errors match Go" {
+    let cases = [
+        ("{1:2}", "invalid character '1'"),
+        ("{,}", "invalid character ','"),
+        ("{]}", "invalid character ']'"),
+        ("{:}", "invalid character ':'"),
+        ("{\"seq\" 1}", "invalid character '1' after object key"),
+        ("{\"seq\":1,}", "invalid character '}' looking for beginning of object key string"),
+        ("{\"seq\":1 2}", "invalid character '2' after object key:value pair"),
+        ("{\"seq\":1 \"seq\":2}", "invalid character '\"' after object key:value pair"),
+        ("{\"seq\":1:2}", "invalid character ':' after object key:value pair"),
+        ("{\"seq\":1]}", "invalid character ']' after object key:value pair"),
+        ("{\"seq\":[1,]}", "invalid character ']' looking for beginning of value"),
+        ("{\"seq\":[,1]}", "invalid character ',' looking for beginning of value"),
+        ("{\"seq\":[1,,2]}", "invalid character ',' looking for beginning of value"),
+        ("{\"seq\":[1:2]}", "invalid character ':' after array element"),
+        ("{\"seq\":[1 2]}", "invalid character '2' after array element"),
+        ("{\"seq\":[tru]}", "invalid character ']' in literal true (expecting 'e')"),
+        ("{\"seq\":[1}", "invalid character '}' after array element"),
+        ("{\"seq\":[]]}", "invalid character ']' after object key:value pair"),
+        ("{\"seq\":}", "invalid character '}' looking for beginning of value"),
+        ("{\"seq\":+1}", "invalid character '+' looking for beginning of value"),
+    ]
+    for (input, want) in cases {
+        assert decode_error(input) == want
+    }
+}
+
+test "literal and number errors match Go" {
+    let cases = [
+        ("not a ledger", "invalid character 'o' in literal null (expecting 'u')"),
+        ("{\"seq\":nals}", "invalid character 'a' in literal null (expecting 'u')"),
+        ("{\"seq\":nulX}", "invalid character 'X' in literal null (expecting 'l')"),
+        ("{\"seq\":truX}", "invalid character 'X' in literal true (expecting 'e')"),
+        ("{\"seq\":truee}", "invalid character 'e' after object key:value pair"),
+        ("{\"seq\":falsX}", "invalid character 'X' in literal false (expecting 'e')"),
+        ("{\"seq\":falsee}", "invalid character 'e' after object key:value pair"),
+        ("{\"seq\":nulll}", "invalid character 'l' after object key:value pair"),
+        ("{\"seq\":1x}", "invalid character 'x' after object key:value pair"),
+        ("{\"seq\":-x}", "invalid character 'x' in numeric literal"),
+        ("{\"seq\":1.}", "invalid character '}' after decimal point in numeric literal"),
+        ("{\"seq\":1.x}", "invalid character 'x' after decimal point in numeric literal"),
+        ("{\"seq\":1e}", "invalid character '}' in exponent of numeric literal"),
+        ("{\"seq\":1e+}", "invalid character '}' in exponent of numeric literal"),
+        ("{\"seq\":1e+x}", "invalid character 'x' in exponent of numeric literal"),
+        ("{\"seq\":01}", "invalid character '1' after object key:value pair"),
+        ("{\"seq\":-01}", "invalid character '1' after object key:value pair"),
+        ("{\"seq\":0.1e-2x}", "invalid character 'x' after object key:value pair"),
+    ]
+    for (input, want) in cases {
+        assert decode_error(input) == want
+    }
+}
+
+test "string syntax errors match Go" {
+    let cases = [
+        ("{\"seq\":\"\\q\"}", "invalid character 'q' in string escape code"),
+        ("{\"seq\":\"\\u12ZZ\"}", "invalid character 'Z' in \\u hexadecimal character escape"),
+        ("{\"seq\":\"a\tb\"}", "invalid character '\\t' in string literal"),
+        ("{\"seq\":\"a\u{1}b\"}", "invalid character '\\x01' in string literal"),
+        ("{\"seq\":\"a\u{0}b\"}", "invalid character '\\x00' in string literal"),
+        ("{\"seq\":\"\\\\\"}", "no error"),
+    ]
+    for (input, want) in cases {
+        assert decode_error(input) == want
+    }
+    assert token_error("\"\\'\"") == "invalid character '\\'' in string escape code"
+    assert decode_error("{\"seq\":\"a\u{7f}b\"}") == "no error"
+}
+
+test "truncated tokens report EOF or unexpected EOF" {
+    let unexpected = [
+        ("\"abc", "unexpected EOF"),
+        ("{\"seq\":\"abc}", "unexpected EOF"),
+        ("{\"seq\":\"\\", "unexpected EOF"),
+        ("{\"seq\":\"\\u12", "unexpected EOF"),
+        ("{\"seq\":tru", "unexpected EOF"),
+        ("{\"seq\":1.", "unexpected EOF"),
+        ("{\"seq\":1e", "unexpected EOF"),
+        ("{\"seq\":1e+", "unexpected EOF"),
+        ("{\"seq\":-", "unexpected EOF"),
+    ]
+    for (input, want) in unexpected {
+        assert decode_error(input) == want
+    }
+    let eof = [
+        ("", "EOF"),
+        (" \n\t\r", "EOF"),
+        ("{\"seq\":", "EOF"),
+        ("{\"schema_version\":", "EOF"),
+    ]
+    for (input, want) in eof {
+        assert decode_error(input) == want
+    }
+    let missing_colon = Decoder.new("{\"seq\"")
+    assert show_token(missing_colon.token()?) == "open:{"
+    assert show_token(missing_colon.token()?) == "text:\"seq\""
+    let colon_err = try { missing_colon.token()?; "no error" } catch { fault.Failed { text } => text }
+    assert colon_err == "EOF"
+    let missing_close = Decoder.new("{\"seq\":\"abc\"")
+    assert show_token(missing_close.token()?) == "open:{"
+    assert show_token(missing_close.token()?) == "text:\"seq\""
+    assert show_token(missing_close.token()?) == "text:\"abc\""
+    assert missing_close.at_end()
+    let close_err = try { missing_close.token()?; "no error" } catch { fault.Failed { text } => text }
+    assert close_err == "EOF"
+}
+
+test "offending characters are quoted as Latin-1 bytes" {
+    assert decode_error(b"{\"seq\":\xff}") == "invalid character 'ÿ' looking for beginning of value"
+    assert decode_error(b"{\"seq\":\x85}") == "invalid character '\\u0085' looking for beginning of value"
+    assert decode_error(b"{\"seq\":\x01}") == "invalid character '\\x01' looking for beginning of value"
+    assert decode_error(b"{\"seq\":\xc3\xa9}") == "invalid character 'Ã' looking for beginning of value"
+    assert decode_error(b"{\"seq\":\xa0}") == "invalid character '\\u00a0' looking for beginning of value"
+    assert decode_error(b"{\"seq\":\xad}") == "invalid character '\\u00ad' looking for beginning of value"
+    assert decode_error(b"{\"seq\":1}\xff") == "invalid character 'ÿ' looking for beginning of value"
+    assert token_error("'x") == "invalid character '\\'' looking for beginning of value"
+    assert token_error("\\x") == "invalid character '\\\\' looking for beginning of value"
+    assert token_error(b"\xef\xbb\xbf{}") == "invalid character 'ï' looking for beginning of value"
+}
+
+test "strings decode escapes, surrogates and invalid UTF-8" {
+    assert text_value("\" \\tSHA256:AbCdEf\\n\"") == " \tSHA256:AbCdEf\n"
+    assert text_value("\"\\u0041b\\u0043\"") == "AbC"
+    assert text_value("\"/\\b\\f\\n\\r\\t\"") == "/\u{8}\u{c}\n\r\t"
+    assert text_value("\"\\u0000\\u001f\\u007f\\u00e9\\u2028\"") == "\u{0}\u{1f}\u{7f}é\u{2028}"
+    assert text_value("\"hash-\\ud83e\\udd89\"") == "hash-🦉"
+    assert text_value("\"hash-é-�\"") == "hash-é-�"
+    assert text_value("\"\\\\ud800\"") == "\\ud800"
+    assert text_value("\"hash-\\\"\\\\uDC00\"") == "hash-\"\\uDC00"
+    assert text_value("\"\\ud800\"") == "\u{fffd}"
+    assert text_value("\"\\ud800A\"") == "\u{fffd}A"
+    assert text_value("\"\\ud800\\u0041\"") == "\u{fffd}A"
+    assert text_value("\"\\ud800\\ud800\"") == "\u{fffd}\u{fffd}"
+    assert text_value("\"\\udfff\\ud800\"") == "\u{fffd}\u{fffd}"
+    assert text_value("\"\\ud800\\uffff\"") == "\u{fffd}\u{ffff}"
+    assert text_value("\"\\ud800\\\\udc00\"") == "\u{fffd}\\udc00"
+    assert text_value(b"\"\xff\"") == "\u{fffd}"
+    assert text_value(b"\"a\xffb\"") == "a\u{fffd}b"
+    assert text_value(b"\"\xc3\xa9\"") == "é"
+    assert text_value(b"\"\xc3\"") == "\u{fffd}"
+    assert text_value(b"\"\xc3(b\"") == "\u{fffd}(b"
+    assert text_value(b"\"\x80\x80\"") == "\u{fffd}\u{fffd}"
+    assert text_value(b"\"\xed\xa0\x80\"") == "\u{fffd}\u{fffd}\u{fffd}"
+    assert text_value(b"\"\xf0\x9f\xa6\x89\"") == "🦉"
+    assert text_value(b"\"\xef\xbf\xbd\"") == "\u{fffd}"
+}
+
+// Expected values come from `ownscout ledger verify` on one-line ledgers.
+test "numbers beyond the f64 range fail unless use_number is set" {
+    assert tokens_text(b"1.7976931348623158e308") == "number:1.7976931348623158e308"
+    assert tokens_text(b"0e9999") == "number:0e9999"
+    assert tokens_text(b"1e-9999") == "number:1e-9999"
+    assert tokens_text(b"18446744073709551616") == "number:18446744073709551616"
+    let tail = "into Go value of type float64"
+    assert decode_error(b"1e9999") == "json: cannot unmarshal number 1e9999 $tail"
+    assert decode_error(b"-1e9999") == "json: cannot unmarshal number -1e9999 $tail"
+    assert decode_error(b"1.7976931348623159e308") == "json: cannot unmarshal number 1.7976931348623159e308 $tail"
+    let d = Decoder.new(b"1e9999")
+    d.use_number()
+    assert show_token(d.token()?) == "number:1e9999"
+}

@@ -1,0 +1,49 @@
+// The records of the append-only ledger and the ways it can fail.
+namespace ledger
+
+/// The largest ledger file, in bytes.
+pub const MAX_LEDGER_SIZE: u64 = 1_048_576
+
+/// The largest encoded record, in bytes, without its newline.
+pub const MAX_RECORD_SIZE: u64 = 65_536
+
+/// The most node results one record holds.
+pub const MAX_NODE_RESULTS: u64 = 4096
+
+/// The previous hash of the first record in a chain.
+pub const ZERO_HASH: str = "0000000000000000000000000000000000000000000000000000000000000000"
+
+/// The result recorded for one node. An empty `reason` is left out of the encoding.
+pub struct NodeResult {
+    pub node_id: str = ""
+    pub status: str = ""
+    pub reason: str = ""
+}
+
+/// One ledger line, in the field order the reference encodes it.
+pub struct Record {
+    pub schema_version: str = ""
+    pub seq: u64 = 0
+    pub prev_record_hash: str = ""
+    pub record_hash: str = ""
+    pub envelope_sha256: str = ""
+    pub packet_binding_sha256: str = ""
+    pub ownscout_version: str = ""
+    pub node_results: Vec<NodeResult> = Vec.new()
+}
+
+/// What an audit of a ledger found. `tip` is empty for a ledger without records.
+pub struct Summary {
+    pub records: u64
+    pub tip: str
+}
+
+/// Why a ledger operation failed.
+pub enum Fault {
+    /// The ledger reached its size cap: archive it and start a fresh chain.
+    Full
+    /// The ledger was readable but its chain is broken.
+    Invalid(str)
+    /// The path or the file could not be used.
+    Io(str)
+}

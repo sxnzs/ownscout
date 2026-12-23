@@ -1,0 +1,344 @@
+// Tests for strict node-envelope-v1 JSON parsing.
+namespace node
+
+priv fn parse_test_node_a() -> Node {
+    Node {
+        node_id: "a"
+        depends_on: []
+        verifier: "evidence.current"
+        evidence_ids: ["e1"]
+    }
+}
+
+priv fn parse_test_binding() -> str {
+    std.text.repeat("0", 64)
+}
+
+priv fn parse_test_env() -> Envelope {
+    Envelope {
+        schema_version: "node-envelope-v1"
+        envelope_id: "envelope-1"
+        packet_id: "packet-1"
+        packet_binding_sha256: parse_test_binding()
+        nodes: [parse_test_node_a()]
+    }
+}
+
+priv fn parse_test_node_json(node: Node) -> str {
+    let out = "{\"node_id\":"
+    gojson.push_string(mut out, node.node_id)
+    out.push(",\"depends_on\":")
+    gojson.push_strings(mut out, node.depends_on)
+    out.push(",\"verifier\":")
+    gojson.push_string(mut out, node.verifier)
+    out.push(",\"evidence_ids\":")
+    gojson.push_strings(mut out, node.evidence_ids)
+    out.push("}")
+    out
+}
+
+priv fn parse_test_envelope_json(env: Envelope) -> str {
+    let out = "{\"schema_version\":"
+    gojson.push_string(mut out, env.schema_version)
+    out.push(",\"envelope_id\":")
+    gojson.push_string(mut out, env.envelope_id)
+    out.push(",\"packet_id\":")
+    gojson.push_string(mut out, env.packet_id)
+    out.push(",\"packet_binding_sha256\":")
+    gojson.push_string(mut out, env.packet_binding_sha256)
+    out.push(",\"nodes\":[")
+    let first = true
+    for node in env.nodes {
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push(parse_test_node_json(node))
+    }
+    out.push("]}")
+    out
+}
+
+priv fn parse_test_error(data: [u8]) -> str {
+    try {
+        let _ = parse_envelope(data)?
+        ""
+    } catch {
+        fault.Failed { text } => text
+    }
+}
+
+priv fn parse_test_ok(data: [u8]) -> Option<Envelope> {
+    try {
+        .Some(parse_envelope(data)?)
+    } catch {
+        fault.Failed { .. } => .None
+    }
+}
+
+priv fn parse_test_env_equal(a: Envelope, b: Envelope) -> bool {
+    if a.schema_version != b.schema_version {
+        return false
+    }
+    if a.envelope_id != b.envelope_id {
+        return false
+    }
+    if a.packet_id != b.packet_id {
+        return false
+    }
+    if a.packet_binding_sha256 != b.packet_binding_sha256 {
+        return false
+    }
+    if a.nodes.len() != b.nodes.len() {
+        return false
+    }
+    for i in 0..a.nodes.len() {
+        if a.nodes[i].node_id != b.nodes[i].node_id {
+            return false
+        }
+        if a.nodes[i].depends_on != b.nodes[i].depends_on {
+            return false
+        }
+        if a.nodes[i].verifier != b.nodes[i].verifier {
+            return false
+        }
+        if a.nodes[i].evidence_ids != b.nodes[i].evidence_ids {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_test_root_map(omit: str, nodes_value: str) -> str {
+    let fields: Vec<str> = []
+    if omit != "envelope_id" {
+        fields.push("\"envelope_id\":\"envelope-1\"")
+    }
+    if omit != "nodes" {
+        fields.push("\"nodes\":${nodes_value}")
+    }
+    if omit != "packet_binding_sha256" {
+        fields.push("\"packet_binding_sha256\":\"${parse_test_binding()}\"")
+    }
+    if omit != "packet_id" {
+        fields.push("\"packet_id\":\"packet-1\"")
+    }
+    if omit != "schema_version" {
+        fields.push("\"schema_version\":\"node-envelope-v1\"")
+    }
+    let out = "{"
+    out.push(std.text.join(fields, ","))
+    out.push("}")
+    out
+}
+
+priv fn parse_test_nested_map(omit: str, override_key: str, override_json: str) -> str {
+    let fields: Vec<str> = []
+    if omit != "depends_on" {
+        let value = if override_key == "depends_on" { override_json } else { "[]" }
+        fields.push("\"depends_on\":${value}")
+    }
+    if omit != "evidence_ids" {
+        let value = if override_key == "evidence_ids" { override_json } else { "[\"e1\"]" }
+        fields.push("\"evidence_ids\":${value}")
+    }
+    if omit != "node_id" {
+        fields.push("\"node_id\":\"a\"")
+    }
+    if omit != "verifier" {
+        fields.push("\"verifier\":\"evidence.current\"")
+    }
+    let out = "{"
+    out.push(std.text.join(fields, ","))
+    out.push("}")
+    out
+}
+
+test "strict envelope boundaries reject malformed documents" {
+    let env = parse_test_env()
+    let valid = parse_test_envelope_json(env)
+    let node_json = parse_test_node_json(parse_test_node_a())
+    let truncated = valid[0..valid.len() - 1].clone()
+    let trailing_comma = "${valid[0..valid.len() - 1]},}"
+    let cases: Vec<str> = [
+        "",
+        " \n\t",
+        "null",
+        "[]",
+        "\"envelope\"",
+        "1",
+        "true",
+        "{}",
+        truncated,
+        "${valid}{}",
+        "${valid} null",
+        "${valid} 1",
+        "${valid} nope",
+        trailing_comma,
+        "${valid} // no",
+        valid.replace("\"envelope_id\":", "\"extra\":false,\"envelope_id\":"),
+        valid.replace("\"node_id\":", "\"extra\":{},\"node_id\":"),
+        valid.replace("\"envelope_id\":", "\"Envelope_ID\":"),
+        valid.replace("\"node_id\":", "\"NODE_ID\":"),
+        valid.replace("\"schema_version\":\"node-envelope-v1\"", "\"schema_version\":null"),
+        valid.replace("\"envelope_id\":\"envelope-1\"", "\"envelope_id\":null"),
+        valid.replace("\"node_id\":\"a\"", "\"node_id\":1"),
+        valid.replace("\"verifier\":\"evidence.current\"", "\"verifier\":true"),
+        valid.replace(node_json, "null"),
+        valid.replace(node_json, "[]"),
+        valid.replace("\"depends_on\":[]", "\"depends_on\":[null]"),
+        valid.replace("\"evidence_ids\":[\"e1\"]", "\"evidence_ids\":[1]"),
+        valid.replace("\"evidence_ids\":[\"e1\"]", "\"evidence_ids\":[null]"),
+        valid.replace("\"evidence_ids\":[\"e1\"]", "\"evidence_ids\":[{}]"),
+        valid.replace("\"depends_on\":[]", "\"depends_on\":[[]]"),
+    ]
+    for data in cases {
+        let err = parse_test_error(data)
+        assert err != ""
+    }
+    let bad_utf8 = std.bytes.Bytes.with_capacity(valid.len())
+    let at = std.text.find(valid, "\"a\"") ?? 0
+    bad_utf8.push_str(valid[0..at + 1])
+    bad_utf8.push_byte(0xff)
+    bad_utf8.push_str(valid[at + 2..])
+    assert parse_test_error(bad_utf8.view_of()) == "envelope is not valid UTF-8"
+    let bom = std.bytes.Bytes.with_capacity(valid.len() + 3)
+    bom.push_bytes(b"\xef\xbb\xbf")
+    bom.push_str(valid)
+    assert parse_test_error(bom.view_of()) != ""
+    assert parse_test_error("") == "parse envelope: EOF"
+    assert parse_test_error("null") == "parse envelope: expected JSON delimiter \"{\""
+    assert parse_test_error("{}")
+        == "parse envelope: missing required fields: [envelope_id nodes packet_binding_sha256 packet_id schema_version]"
+    assert parse_test_error("${valid}{}") == "trailing JSON after envelope"
+    assert parse_test_error("${valid} nope")
+        == "trailing data after envelope: invalid character 'o' in literal null (expecting 'u')"
+}
+
+test "strict envelope boundaries accept whitespace and escaped keys" {
+    let env = parse_test_env()
+    let valid = parse_test_envelope_json(env)
+    let inputs: Vec<str> = [
+        valid.clone(),
+        " \n\t $valid \r\n",
+        valid.replace("\"node_id\"", "\"node_\\u0069d\""),
+    ]
+    for data in inputs {
+        let got = parse_test_ok(data)
+        assert got is .Some
+        let .Some(parsed) = got else {
+            assert false
+            return
+        }
+        assert parse_test_env_equal(parsed, env)
+    }
+}
+
+test "duplicate object keys are rejected in every field" {
+    let env = parse_test_env()
+    let valid = parse_test_envelope_json(env)
+    let cases: Vec<(str, str)> = [
+        (
+            "\"schema_version\":",
+            "\"schema_version\":\"node-envelope-v1\",\"schema_version\":",
+        ),
+        ("\"envelope_id\":", "\"envelope_id\":\"other\",\"envelope_id\":"),
+        ("\"packet_id\":", "\"packet_id\":\"packet-1\",\"packet_id\":"),
+        (
+            "\"packet_binding_sha256\":",
+            "\"packet_binding_sha256\":\"other\",\"packet_binding_sha256\":",
+        ),
+        ("\"nodes\":", "\"nodes\":[],\"nodes\":"),
+        ("\"node_id\":", "\"node_id\":\"a\",\"node_id\":"),
+        ("\"depends_on\":", "\"depends_on\":[],\"depends_on\":"),
+        ("\"verifier\":", "\"verifier\":\"evidence.current\",\"verifier\":"),
+        ("\"evidence_ids\":", "\"evidence_ids\":[\"e1\"],\"evidence_ids\":"),
+        (
+            "\"packet_id\":",
+            "\"packet_\\u0069d\":\"packet-1\",\"packet_id\":",
+        ),
+        (
+            "\"node_id\":",
+            "\"node_\\u0069d\":\"a\",\"node_id\":",
+        ),
+    ]
+    for (old, new) in cases {
+        let data = valid.replace(old, new)
+        let err = parse_test_error(data)
+        assert err.contains("duplicate JSON object key")
+        assert err.starts_with("parse envelope: ")
+    }
+    let two = parse_test_env()
+    two.nodes.push(Node {
+        node_id: "b"
+        depends_on: []
+        verifier: "evidence.current"
+        evidence_ids: ["e1"]
+    })
+    let data = parse_test_envelope_json(two)
+    assert parse_test_error(data) == ""
+}
+
+test "required fields and array types are enforced" {
+    let node_json = parse_test_node_json(parse_test_node_a())
+    for field in ["schema_version", "envelope_id", "packet_id", "packet_binding_sha256", "nodes"] {
+        let data = parse_test_root_map(field, "[$node_json]")
+        assert parse_test_error(data) != ""
+    }
+    for field in ["node_id", "depends_on", "verifier", "evidence_ids"] {
+        let nested = parse_test_nested_map(field, "", "null")
+        let data = parse_test_root_map("", "[$nested]")
+        assert parse_test_error(data) != ""
+    }
+    let invalid: Vec<str> = ["null", "\"\"", "{}", "false"]
+    for field in ["nodes", "depends_on", "evidence_ids"] {
+        for value in invalid {
+            if field == "nodes" {
+                let data = parse_test_root_map("", value)
+                assert parse_test_error(data) != ""
+            } else {
+                let nested = parse_test_nested_map("", field, value)
+                let data = parse_test_root_map("", "[$nested]")
+                assert parse_test_error(data) != ""
+            }
+        }
+    }
+    let empty_evidence = Node {
+        node_id: "a"
+        depends_on: []
+        verifier: "evidence.current"
+        evidence_ids: []
+    }
+    let empty_env = Envelope {
+        schema_version: "node-envelope-v1"
+        envelope_id: "envelope-1"
+        packet_id: "packet-1"
+        packet_binding_sha256: parse_test_binding()
+        nodes: [empty_evidence]
+    }
+    assert parse_test_error(parse_test_envelope_json(empty_env))
+        == "nodes[0].evidence_ids must be a non-empty, non-null array"
+    let empty_nodes = Envelope {
+        schema_version: "node-envelope-v1"
+        envelope_id: "envelope-1"
+        packet_id: "packet-1"
+        packet_binding_sha256: parse_test_binding()
+        nodes: []
+    }
+    let err = parse_test_error(parse_test_envelope_json(empty_nodes))
+    assert err == "nodes must contain at least one node"
+    assert err.contains("at least one node")
+}
+
+test "input limit is inclusive at one mebibyte" {
+    let env = parse_test_env()
+    let valid = parse_test_envelope_json(env)
+    let pad = std.text.repeat(" ", MAX_INPUT_BYTES - valid.len())
+    let data = std.bytes.Bytes.with_capacity(MAX_INPUT_BYTES)
+    data.push_str(valid)
+    data.push_str(pad)
+    assert data.len() == MAX_INPUT_BYTES
+    assert parse_test_error(data.view_of()) == ""
+    data.push_byte(' ')
+    assert parse_test_error(data.view_of()) == "envelope exceeds 1048576 byte input limit"
+}

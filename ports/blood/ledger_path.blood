@@ -1,0 +1,104 @@
+// Ledger path safety checks matching Go's filepath and internal/ledger.
+namespace ledger
+
+/// Resolves path against cwd, follows symlinks, and requires a directory.
+pub fn resolve_repo_root(cwd: str, path: str) -> str needs { std.os.Libc } fails { fault.Failed } {
+    let absolute = gofs.abs(cwd, path)
+    let resolved = try {
+        gofs.eval_symlinks(absolute)?
+    } catch {
+        fault.Failed { text } => fail fault.Failed {
+            text: "resolve repository path ${gotext.quote(path)}: ${text}",
+        },
+    }
+    let info = try {
+        gofs.stat(resolved)?
+    } catch {
+        gofs.PathError { code, .. } => fail fault.Failed {
+            text: "stat repository path ${gotext.quote(path)}: stat ${resolved}: ${gofs.errno_text(code)}",
+        },
+    }
+    if !info.is_dir() {
+        fail fault.Failed {
+            text: "repository path ${gotext.quote(path)} is not a directory",
+        }
+    }
+    gofs.clean(resolved)
+}
+
+/// Rejects any symbolic link in path except the macOS /var system link.
+pub fn reject_symlink_ancestors(path: str) needs { std.os.Libc } fails { fault.Failed } {
+    let current: str = if path.starts_with("/") { "/" } else { "" }
+    let rest = if path.starts_with("/") { path[1..].clone() } else { path.clone() }
+    for part in rest.split("/") {
+        if part != "" && part != "." {
+            let next = gofs.join(current, part)
+            current = next
+            let info_opt: Option<gofs.Info> = try {
+                Option.Some(gofs.lstat(current)?)
+            } catch {
+                gofs.PathError { code, .. } => {
+                    if code == std.os.ENOENT {
+                        Option.None
+                    } else {
+                        fail fault.Failed {
+                            text: "inspect ledger path ancestor ${gotext.quote(current)}: lstat ${current}: ${gofs.errno_text(code)}",
+                        }
+                    }
+                },
+            }
+            if info_opt is .Some(info) {
+                if info.is_symlink() && !ledger_path_permitted_system_symlink(current) {
+                    fail fault.Failed {
+                        text: "ledger path ${gotext.quote(path)} has symlink ancestor ${gotext.quote(current)}",
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn ledger_path_permitted_system_symlink(path: str) -> bool needs { std.os.Libc } {
+    if gofs.clean(path) != "/var" {
+        return false
+    }
+    let resolved: Option<str> = try {
+        Option.Some(gofs.eval_symlinks(path)?)
+    } catch {
+        fault.Failed { .. } => Option.None,
+    }
+    if resolved is .Some(target) {
+        gofs.clean(target) == "/private/var"
+    } else {
+        false
+    }
+}
+
+/// Rejects a ledger path that is the repository or lies below it.
+pub fn reject_inside_repo(ledger_path: str, repo_path: str) needs { std.os.Libc } fails { fault.Failed } {
+    let rel = try {
+        gofs.rel(repo_path, ledger_path)?
+    } catch {
+        fault.Failed { text } => fail fault.Failed {
+            text: "compare ledger and repository paths: ${text}",
+        },
+    }
+    if rel == "." || (rel != ".." && !rel.starts_with("../")) {
+        fail fault.Failed {
+            text: "ledger path ${gotext.quote(ledger_path)} is inside repository ${gotext.quote(repo_path)}",
+        }
+    }
+}
+
+/// Resolves the ledger's parent directory and keeps the final component.
+pub fn resolve_ledger_path(path: str) -> str needs { std.os.Libc } fails { fault.Failed } {
+    let parent = gofs.dir(path)
+    let resolved_parent = try {
+        gofs.eval_symlinks(parent)?
+    } catch {
+        fault.Failed { text } => fail fault.Failed {
+            text: "resolve ledger path ${gotext.quote(path)}: ${text}",
+        },
+    }
+    gofs.join(resolved_parent, gofs.base(path))
+}

@@ -1,0 +1,340 @@
+// Tests for read-only ledger audits and locked rotation.
+namespace ledger
+
+priv const LEDGER_AUDIT_SEED_LINE: str = "{\"schema_version\":\"ownscout-ledger-v1\",\"seq\":1,\"prev_record_hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"record_hash\":\"15f1081bbfe69a07da19cc3ae59930638980bb944be90ac1e2db2726cad63ed6\",\"envelope_sha256\":\"2c4f1e238788baeeb21f070e98a4bae098218439c1bdbd5f5df4e8f74df710d3\",\"packet_binding_sha256\":\"63d0897ae0c01ee58180a5240dfeea403d99a9d7f6d42e079af6330e8e7267ca\",\"ownscout_version\":\"0.1.0\",\"node_results\":[{\"node_id\":\"build\",\"status\":\"evidence_current\"}]}"
+
+priv const LEDGER_AUDIT_SEED_TIP: str = "15f1081bbfe69a07da19cc3ae59930638980bb944be90ac1e2db2726cad63ed6"
+
+priv const LEDGER_AUDIT_SECOND_LINE: str = "{\"schema_version\":\"ownscout-ledger-v1\",\"seq\":2,\"prev_record_hash\":\"15f1081bbfe69a07da19cc3ae59930638980bb944be90ac1e2db2726cad63ed6\",\"record_hash\":\"6d834578952400dfcf986f6e223c5412bff2f02a2bc55b5ac1806ba113c1a043\",\"envelope_sha256\":\"2c4f1e238788baeeb21f070e98a4bae098218439c1bdbd5f5df4e8f74df710d3\",\"packet_binding_sha256\":\"63d0897ae0c01ee58180a5240dfeea403d99a9d7f6d42e079af6330e8e7267ca\",\"ownscout_version\":\"0.1.0\",\"node_results\":[{\"node_id\":\"build\",\"status\":\"evidence_current\"}]}"
+
+
+priv const LEDGER_AUDIT_SECOND_TIP: str = "6d834578952400dfcf986f6e223c5412bff2f02a2bc55b5ac1806ba113c1a043"
+
+priv fn ledger_audit_verify_outcome(cwd: str, path: str) -> (str, str) needs { std.os.Libc } {
+    try {
+        let summary = verify(cwd, path)?
+        ("ok", "${summary.records}|${summary.tip}")
+    } catch {
+        Fault.Invalid(text) => ("invalid", text.clone()),
+        Fault.Io(text) => ("io", text.clone()),
+        Fault.Full => ("full", ""),
+    }
+}
+
+priv fn ledger_audit_rotate_outcome(cwd: str, path: str) -> (str, str) needs { std.os.Libc } {
+    try {
+        let rotation = rotate(cwd, path)?
+        ("ok", "${rotation.archive}|${rotation.summary.records}|${rotation.summary.tip}")
+    } catch {
+        Fault.Invalid(text) => ("invalid", text.clone()),
+        Fault.Io(text) => ("io", text.clone()),
+        Fault.Full => ("full", ""),
+    }
+}
+
+priv fn ledger_audit_exists(path: str) -> bool needs { std.os.Libc } {
+    try {
+        let _ = gofs.lstat(path)?
+        true
+    } catch {
+        gofs.PathError { .. } => false,
+    }
+}
+
+priv fn ledger_audit_open_denied(path: str) -> bool needs { std.os.Libc } {
+    try {
+        let fd = std.os.open(path, std.os.O_RDONLY, 0u32)?
+        std.os.close_quiet(move fd)
+        false
+    } catch {
+        std.os.Errno { code } => code == std.os.EACCES,
+    }
+}
+
+priv fn ledger_audit_dir_writable(dir: str) -> bool needs { std.os.Libc } {
+    let probe = "${dir}/.ledger-audit-probe"
+    try {
+        let fd = std.os.open(probe, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 0o600u32)?
+        std.os.close_quiet(move fd)
+        std.os.unlink_quiet(probe)
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+test "ledger audit verify summarizes under a held lock without modifying" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("ledger-audit-verify")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let path = temp.join("ledger.jsonl")?
+        let one = "${LEDGER_AUDIT_SEED_LINE}\n"
+        std.sys.write_text(path, one)?
+
+        let lock_fd = std.os.open(path, std.os.O_RDWR, 0u32)?
+        defer std.os.close_quiet(move lock_fd)
+        let raw = lock_fd.borrow().raw_fd()
+        let _ = std.os.Libc.flock(raw, std.os.LOCK_EX | std.os.LOCK_NB)?
+
+        let (kind, payload) = ledger_audit_verify_outcome(root, "ledger.jsonl")
+        assert kind == "ok"
+        assert payload == "1|${LEDGER_AUDIT_SEED_TIP}"
+        assert std.sys.Fs.read_text(path)? == one
+
+        let two = "${LEDGER_AUDIT_SEED_LINE}\n${LEDGER_AUDIT_SECOND_LINE}\n"
+        std.sys.write_text(path, two)?
+        let (kind2, payload2) = ledger_audit_verify_outcome(root, "ledger.jsonl")
+        assert kind2 == "ok"
+        assert payload2 == "2|${LEDGER_AUDIT_SECOND_TIP}"
+    }
+}
+
+test "ledger audit verify and rotate reject a missing ledger without creating it" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("ledger-audit-missing")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let path = temp.join("missing.jsonl")?
+        let want = "read ledger \"${path}\": lstat ${path}: no such file or directory"
+
+        let (kind, text) = ledger_audit_verify_outcome(root, "missing.jsonl")
+        assert kind == "io"
+        assert text == want
+        let (rkind, rtext) = ledger_audit_rotate_outcome(root, "missing.jsonl")
+        assert rkind == "io"
+        assert rtext == want
+        assert !ledger_audit_exists(path)
+    }
+}
+
+test "ledger audit verify and rotate classify broken chains as invalid" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("ledger-audit-broken")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+
+        let garbage = temp.join("garbage.jsonl")?
+        std.sys.write_text(garbage, "not a ledger\n")?
+        let want_garbage =
+            "validate ledger \"${garbage}\": line 1: malformed JSON: invalid character 'o' in literal null (expecting 'u')"
+        let (kind, text) = ledger_audit_verify_outcome(root, "garbage.jsonl")
+        assert kind == "invalid"
+        assert text == want_garbage
+        let (rkind, rtext) = ledger_audit_rotate_outcome(root, "garbage.jsonl")
+        assert rkind == "invalid"
+        assert rtext == want_garbage
+        assert ledger_audit_exists(garbage)
+
+        let forged = temp.join("forged.jsonl")?
+        let forged_line = LEDGER_AUDIT_SEED_LINE.replace(
+            LEDGER_AUDIT_SEED_TIP,
+            ZERO_HASH,
+        )
+        std.sys.write_text(forged, "${forged_line}\n")?
+        let want_forged =
+            "validate ledger \"${forged}\": line 1: record_hash does not match canonical record"
+        let (fkind, ftext) = ledger_audit_verify_outcome(root, "forged.jsonl")
+        assert fkind == "invalid"
+        assert ftext == want_forged
+    }
+}
+
+test "ledger audit rejects directories symlinks and fifos as non-regular" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("ledger-audit-nonreg")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+
+        let dir = temp.join("dir")?
+        std.sys.Fs.create_dir(dir)?
+        let want_dir = "read ledger \"${dir}\": not a regular file"
+        let (kind, text) = ledger_audit_verify_outcome(root, "dir")
+        assert kind == "io"
+        assert text == want_dir
+        let (rkind, rtext) = ledger_audit_rotate_outcome(root, "dir")
+        assert rkind == "io"
+        assert rtext == want_dir
+
+        let target = temp.join("target.jsonl")?
+        std.sys.write_text(target, "${LEDGER_AUDIT_SEED_LINE}\n")?
+        let link = temp.join("link.jsonl")?
+        std.os.symlink("target.jsonl", link)?
+        let want_link = "read ledger \"${link}\": not a regular file"
+        let (lkind, ltext) = ledger_audit_verify_outcome(root, "link.jsonl")
+        assert lkind == "io"
+        assert ltext == want_link
+        let (rlkind, rltext) = ledger_audit_rotate_outcome(root, "link.jsonl")
+        assert rlkind == "io"
+        assert rltext == "ledger path \"${link}\" has symlink ancestor \"${link}\""
+
+        let fifo = temp.join("fifo")?
+        let cmd = std.sys.command("mkfifo")
+        std.sys.arg(mut cmd, fifo)
+        let _ = std.sys.Process.run(cmd)?
+        let want_fifo = "read ledger \"${fifo}\": not a regular file"
+        let (fkind, ftext) = ledger_audit_verify_outcome(root, "fifo")
+        assert fkind == "io"
+        assert ftext == want_fifo
+        let (rfkind, rftext) = ledger_audit_rotate_outcome(root, "fifo")
+        assert rfkind == "io"
+        assert rftext == want_fifo
+    }
+}
+
+test "ledger audit verify follows a symlinked parent while rotate rejects it" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("ledger-audit-linkparent")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let real = temp.join("real")?
+        std.sys.Fs.create_dir(real)?
+        let path = temp.join("real/led.jsonl")?
+        std.sys.write_text(path, "${LEDGER_AUDIT_SEED_LINE}\n")?
+        let link = temp.join("link")?
+        std.os.symlink("real", link)?
+        let via = temp.join("link/led.jsonl")?
+
+        let (kind, payload) = ledger_audit_verify_outcome(root, "link/led.jsonl")
+        assert kind == "ok"
+        assert payload == "1|${LEDGER_AUDIT_SEED_TIP}"
+        let (rkind, rtext) = ledger_audit_rotate_outcome(root, "link/led.jsonl")
+        assert rkind == "io"
+        assert rtext == "ledger path \"${via}\" has symlink ancestor \"${link}\""
+        assert ledger_audit_exists(path)
+    }
+}
+
+test "ledger audit verify accepts an empty ledger and rotate refuses it" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("ledger-audit-empty")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let path = temp.join("empty.jsonl")?
+        std.sys.write_text(path, "")?
+
+        let (kind, payload) = ledger_audit_verify_outcome(root, "empty.jsonl")
+        assert kind == "ok"
+        assert payload == "0|"
+        let (rkind, rtext) = ledger_audit_rotate_outcome(root, "empty.jsonl")
+        assert rkind == "io"
+        assert rtext == "ledger \"${path}\" is empty"
+        assert ledger_audit_exists(path)
+    }
+}
+
+test "ledger audit verify and rotate enforce the size cap as an io fault" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("ledger-audit-cap")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let path = temp.join("over.jsonl")?
+        std.sys.write_text(path, std.text.repeat("x", MAX_LEDGER_SIZE + 1))?
+        let want = "read ledger \"${path}\": ledger exceeds ${MAX_LEDGER_SIZE} bytes"
+
+        let (kind, text) = ledger_audit_verify_outcome(root, "over.jsonl")
+        assert kind == "io"
+        assert text == want
+        let (rkind, rtext) = ledger_audit_rotate_outcome(root, "over.jsonl")
+        assert rkind == "io"
+        assert rtext == want
+        assert ledger_audit_exists(path)
+    }
+}
+
+test "ledger audit rotate archives by tip and refuses an existing archive" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("ledger-audit-rotate")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let path = temp.join("ledger.jsonl")?
+        let content = "${LEDGER_AUDIT_SEED_LINE}\n"
+        std.sys.write_text(path, content)?
+        let archive = temp.join("ledger.jsonl.15f1081b")?
+
+        let (kind, payload) = ledger_audit_rotate_outcome(root, "ledger.jsonl")
+        assert kind == "ok"
+        assert payload == "${archive}|1|${LEDGER_AUDIT_SEED_TIP}"
+        assert !ledger_audit_exists(path)
+        assert std.sys.Fs.read_text(archive)? == content
+
+        std.sys.write_text(path, content)?
+        let (ckind, ctext) = ledger_audit_rotate_outcome(root, "ledger.jsonl")
+        assert ckind == "io"
+        assert ctext == "archive \"${archive}\" already exists"
+        assert ledger_audit_exists(path)
+        assert std.sys.Fs.read_text(archive)? == content
+    }
+}
+
+test "ledger audit reports permission and rename failures like Go" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("ledger-audit-perm")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+
+        let path = temp.join("locked.jsonl")?
+        std.sys.write_text(path, "${LEDGER_AUDIT_SEED_LINE}\n")?
+        let fd = std.os.open(path, std.os.O_RDONLY, 0u32)?
+        defer std.os.close_quiet(move fd)
+        let raw = fd.borrow().raw_fd()
+        std.os.fchmod(raw, 0u32)?
+        if ledger_audit_open_denied(path) {
+            let (kind, text) = ledger_audit_verify_outcome(root, "locked.jsonl")
+            assert kind == "io"
+            assert text == "read ledger \"${path}\": open ${path}: permission denied"
+            let (rkind, rtext) = ledger_audit_rotate_outcome(root, "locked.jsonl")
+            assert rkind == "io"
+            assert rtext == "open ledger \"${path}\": open ${path}: permission denied"
+        }
+        std.os.fchmod(raw, 0o644u32)?
+
+        let rod = temp.join("rod")?
+        std.sys.Fs.create_dir(rod)?
+        let file = temp.join("rod/ledger.jsonl")?
+        std.sys.write_text(file, "${LEDGER_AUDIT_SEED_LINE}\n")?
+        let dfd = std.os.open(rod, std.os.O_RDONLY, 0u32)?
+        defer std.os.close_quiet(move dfd)
+        let draw = dfd.borrow().raw_fd()
+        std.os.fchmod(draw, 0o555u32)?
+        let writable = ledger_audit_dir_writable(rod)
+        let (rkind2, rtext2) = ledger_audit_rotate_outcome(root, "rod/ledger.jsonl")
+        std.os.fchmod(draw, 0o755u32)?
+        if !writable {
+            assert rkind2 == "io"
+            assert rtext2 ==
+                "rename ledger \"${file}\": rename ${file} ${file}.15f1081b: permission denied"
+            assert ledger_audit_exists(file)
+        } else {
+            assert rkind2 == "ok"
+        }
+    }
+}
+
+test "ledger audit rotate refuses a locked ledger while verify ignores the lock" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("ledger-audit-lock")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let path = temp.join("ledger.jsonl")?
+        std.sys.write_text(path, "${LEDGER_AUDIT_SEED_LINE}\n")?
+
+        let lock_fd = std.os.open(path, std.os.O_RDWR, 0u32)?
+        defer std.os.close_quiet(move lock_fd)
+        let raw = lock_fd.borrow().raw_fd()
+        let _ = std.os.Libc.flock(raw, std.os.LOCK_EX | std.os.LOCK_NB)?
+
+        let (kind, payload) = ledger_audit_verify_outcome(root, "ledger.jsonl")
+        assert kind == "ok"
+        assert payload == "1|${LEDGER_AUDIT_SEED_TIP}"
+        let (rkind, rtext) = ledger_audit_rotate_outcome(root, "ledger.jsonl")
+        assert rkind == "io"
+        assert rtext == "lock ledger \"${path}\": resource temporarily unavailable"
+        assert ledger_audit_exists(path)
+
+        let _ = std.os.Libc.flock(raw, std.os.LOCK_UN)?
+        let (okind, opayload) = ledger_audit_rotate_outcome(root, "ledger.jsonl")
+        assert okind == "ok"
+        assert opayload == "${path}.15f1081b|1|${LEDGER_AUDIT_SEED_TIP}"
+    }
+}

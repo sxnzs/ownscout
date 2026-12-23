@@ -1,0 +1,400 @@
+// The append-only ledger store: opening, appending records, and closing.
+namespace ledger
+
+/// An open, exclusively locked ledger file and the chain state to append to.
+pub linear struct Store {
+    priv file: std.os.Fd
+    priv path: str
+    priv next_seq: u64
+    priv prev_hash: str
+    priv broken: bool
+}
+
+/// Opens a ledger outside the repository and locks it for appending.
+pub fn open(cwd: str, path: str, repo_root: str) -> Store needs { std.os.Libc } fails { Fault } {
+    let resolved_repo = try {
+        resolve_repo_root(cwd, repo_root)?
+    } catch {
+        fault.Failed { text } => fail Fault.Io(text.clone()),
+    }
+    let ledger_path = gofs.clean(gofs.abs(cwd, path))
+    try {
+        reject_symlink_ancestors(ledger_path)?
+    } catch {
+        fault.Failed { text } => fail Fault.Io(text.clone()),
+    }
+
+    let expected_file_info: Option<gofs.Info> = Option.None
+    let inspected: Option<gofs.Info> = try {
+        Option.Some(gofs.lstat(ledger_path)?)
+    } catch {
+        gofs.PathError { code, .. } => {
+            if code == std.os.ENOENT {
+                Option.None
+            } else {
+                fail Fault.Io(
+                    "inspect ledger ${gotext.quote(ledger_path)}: lstat ${ledger_path}: ${gofs.errno_text(code)}",
+                )
+            }
+        },
+    }
+    if inspected is .Some(info) {
+        if info.is_symlink() {
+            fail Fault.Io("ledger path ${gotext.quote(ledger_path)} is a symlink")
+        }
+        expected_file_info = Option.Some(info)
+    }
+
+    let resolved_ledger_path = try {
+        resolve_ledger_path(ledger_path)?
+    } catch {
+        fault.Failed { text } => fail Fault.Io(text.clone()),
+    }
+    try {
+        reject_inside_repo(resolved_ledger_path, resolved_repo)?
+    } catch {
+        fault.Failed { text } => fail Fault.Io(text.clone()),
+    }
+
+    let parent_path = gofs.dir(ledger_path)
+    let parent_fd: std.os.Fd = try {
+        std.os.open(parent_path, std.os.O_RDONLY | std.os.O_CLOEXEC, 0u32)?
+    } catch {
+        std.os.Errno { code } => fail Fault.Io(
+            "open ledger parent ${gotext.quote(parent_path)}: open ${parent_path}: ${gofs.errno_text(code)}",
+        ),
+    }
+    defer std.os.close_quiet(move parent_fd)
+    let parent_info: gofs.Info = try {
+        gofs.fstat(parent_fd, parent_path)?
+    } catch {
+        gofs.PathError { code, .. } => fail Fault.Io(
+            "stat ledger parent ${gotext.quote(parent_path)}: stat ${parent_path}: ${gofs.errno_text(code)}",
+        ),
+    }
+
+    let file_fd: std.os.Fd = try {
+        std.os.open(
+            ledger_path,
+            std.os.O_RDWR | std.os.O_CREAT | std.os.O_APPEND | std.os.O_CLOEXEC | std.os.o_nofollow(),
+            0o600,
+        )?
+    } catch {
+        std.os.Errno { code } => fail Fault.Io(
+            "open ledger ${gotext.quote(ledger_path)}: open ${ledger_path}: ${gofs.errno_text(code)}",
+        ),
+    }
+    errdefer ledger_store_release_quiet(move file_fd)
+
+    try {
+        ledger_store_lock_file(file_fd)?
+    } catch {
+        fault.Failed { text } => fail Fault.Io(
+            "lock ledger ${gotext.quote(ledger_path)}: ${text}",
+        ),
+    }
+    try {
+        ledger_store_reject_opened_file(
+            ledger_path,
+            resolved_ledger_path,
+            resolved_repo,
+            expected_file_info,
+            parent_info,
+            file_fd,
+        )?
+    } catch {
+        fault.Failed { text } => fail Fault.Io(text.clone()),
+    }
+
+    let file_info: gofs.Info = try {
+        gofs.fstat(file_fd, ledger_path)?
+    } catch {
+        gofs.PathError { code, .. } => fail Fault.Io(
+            "stat ledger ${gotext.quote(ledger_path)}: stat ${ledger_path}: ${gofs.errno_text(code)}",
+        ),
+    }
+    if file_info.size > MAX_LEDGER_SIZE.to_i64() {
+        fail Fault.Full
+    }
+
+    try {
+        let _ = file_fd.lseek(0, std.os.SEEK_SET)?
+    } catch {
+        std.os.Errno { code } => fail Fault.Io(
+            "seek ledger ${gotext.quote(ledger_path)}: seek ${ledger_path}: ${gofs.errno_text(code)}",
+        ),
+    }
+    let data: Vec<u8> = try {
+        gofs.read_upto(file_fd, ledger_path, MAX_LEDGER_SIZE + 1)?
+    } catch {
+        gofs.PathError { code, .. } => fail Fault.Io(
+            "read ledger ${gotext.quote(ledger_path)}: read ${ledger_path}: ${gofs.errno_text(code)}",
+        ),
+    }
+    if data.len() > MAX_LEDGER_SIZE {
+        fail Fault.Full
+    }
+
+    let chain: Chain = try {
+        validate_ledger(data.view_of())?
+    } catch {
+        fault.Failed { text } => fail Fault.Invalid(
+            "validate ledger ${gotext.quote(ledger_path)}: ${text}",
+        ),
+    }
+    let first_prev = if chain.records == 0 { ZERO_HASH.clone() } else { chain.tip.clone() }
+    Store {
+        file: file_fd,
+        path: ledger_path.clone(),
+        next_seq: chain.records + 1,
+        prev_hash: first_prev,
+        broken: false,
+    }
+}
+
+/// Validates inputs, appends one chained record, and syncs the ledger.
+pub fn append(
+    mut s: Store,
+    envelope_sha256: str,
+    packet_binding_sha256: str,
+    version: str,
+    results: Vec<NodeResult>,
+) -> Record needs { std.os.Libc } fails { Fault } {
+    if s.broken {
+        fail Fault.Io("ledger is unusable after a previous append failure")
+    }
+    try {
+        validate_sha256("envelope_sha256", envelope_sha256)?
+    } catch {
+        fault.Failed { text } => fail Fault.Io(text.clone()),
+    }
+    try {
+        validate_sha256("packet_binding_sha256", packet_binding_sha256)?
+    } catch {
+        fault.Failed { text } => fail Fault.Io(text.clone()),
+    }
+    if version == "" {
+        fail Fault.Io("ownscout_version must be non-empty")
+    }
+    if ledger_store_contains_nul(version) {
+        fail Fault.Io("ownscout_version contains a NUL byte")
+    }
+    if results.len() == 0 {
+        fail Fault.Io("node_results must be non-empty")
+    }
+    if results.len() > MAX_NODE_RESULTS {
+        fail Fault.Io("node_results exceeds ${MAX_NODE_RESULTS} results")
+    }
+
+    let record = Record {
+        schema_version: "ownscout-ledger-v1",
+        seq: s.next_seq,
+        prev_record_hash: s.prev_hash.clone(),
+        record_hash: ZERO_HASH.clone(),
+        envelope_sha256: envelope_sha256.clone(),
+        packet_binding_sha256: packet_binding_sha256.clone(),
+        ownscout_version: version.clone(),
+        node_results: results.clone(),
+    }
+    try {
+        validate_record(record, s.next_seq, s.prev_hash)?
+    } catch {
+        fault.Failed { text } => fail Fault.Io(text.clone()),
+    }
+
+    let hash = hash_record(record)
+    record.record_hash = hash.clone()
+    let encoded = encode_record(record)
+    if encoded.len() > MAX_RECORD_SIZE {
+        fail Fault.Io("record exceeds ${MAX_RECORD_SIZE} bytes")
+    }
+    let bytes = std.bytes.of_str(encoded)
+    bytes.push('\n')
+
+    let file_size: i64 = try {
+        gofs.fstat(s.file, s.path)?.size
+    } catch {
+        gofs.PathError { code, .. } => {
+            s.broken = true
+            fail Fault.Io(
+                "stat ledger before append: stat ${s.path}: ${gofs.errno_text(code)}",
+            )
+        },
+    }
+    let limit: i64 = MAX_LEDGER_SIZE.to_i64()
+    if file_size < 0 || file_size > limit || bytes.len().to_i64() > limit - file_size {
+        fail Fault.Full
+    }
+
+    try {
+        ledger_store_write_all(s.file, s.path, bytes.view_of())?
+    } catch {
+        fault.Failed { text } => {
+            s.broken = true
+            fail Fault.Io("append ledger record: ${text}")
+        },
+    }
+    try {
+        std.os.sync(s.file)?
+    } catch {
+        std.os.Errno { code } => {
+            s.broken = true
+            fail Fault.Io("sync ledger: fsync ${s.path}: ${gofs.errno_text(code)}")
+        },
+    }
+
+    s.next_seq += 1
+    s.prev_hash = hash
+    record
+}
+
+/// Unlocks the ledger file, then closes its descriptor.
+pub fn close(move s: Store) needs { std.os.Libc } fails { Fault } {
+    let Store {
+        file: file_fd,
+        path: path,
+        next_seq: _,
+        prev_hash: _,
+        broken: _,
+    } = move s
+    let unlock_error: Option<str> = try {
+        std.os.flock(file_fd, .Unlock)?
+        Option.None
+    } catch {
+        std.os.Errno { code } => Option.Some(gofs.errno_text(code)),
+    }
+    let close_error: Option<str> = try {
+        std.os.close(move file_fd)?
+        Option.None
+    } catch {
+        std.os.Errno { code } => Option.Some("close ${path}: ${gofs.errno_text(code)}"),
+    }
+    if unlock_error is .Some(unlock_text) {
+        if close_error is .Some(close_text) {
+            fail Fault.Io("${unlock_text}\n${close_text}")
+        }
+        fail Fault.Io(unlock_text)
+    }
+    if close_error is .Some(close_text) {
+        fail Fault.Io(close_text)
+    }
+}
+
+priv fn ledger_store_contains_nul(value: str) -> bool {
+    for i in 0..value.len() {
+        if value.byte(i) == 0 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ledger_store_write_all(
+    file: std.os.Fd,
+    path: str,
+    data: [u8],
+) -> () needs { std.os.Libc } fails { fault.Failed } {
+    let raw = std.os.BorrowedFd.raw_fd(file.borrow())
+    let offset: u64 = 0
+    while offset < data.len() {
+        let outcome: Option<i64> = try {
+            Option.Some(std.os.Libc.write(raw, data[offset..])?)
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR {
+                    Option.None
+                } else {
+                    fail fault.Failed { text: "write ${path}: ${gofs.errno_text(code)}" }
+                }
+            },
+        }
+        if outcome is .Some(written) {
+            if written <= 0 {
+                fail fault.Failed { text: "short write" }
+            }
+            offset += written.to_u64()
+        }
+    }
+}
+
+priv fn ledger_store_lock_file(file: std.os.Fd) -> () needs { std.os.Libc } fails { fault.Failed } {
+    try {
+        std.os.flock(file, .ExclusiveNonBlocking)?
+    } catch {
+        std.os.Errno { code } => fail fault.Failed { text: gofs.errno_text(code) },
+    }
+}
+
+priv fn ledger_store_release_quiet(move file: std.os.Fd) needs { std.os.Libc } {
+    let _unlocked: bool = try {
+        std.os.flock(file, .Unlock)?
+        true
+    } catch {
+        std.os.Errno { code: _ } => false,
+    }
+    std.os.close_quiet(move file)
+}
+
+priv fn ledger_store_reject_opened_file(
+    path: str,
+    expected_resolved_path: str,
+    resolved_repo: str,
+    expected_file_info: Option<gofs.Info>,
+    expected_parent_info: gofs.Info,
+    file: std.os.Fd,
+) -> () needs { std.os.Libc } fails { fault.Failed } {
+    reject_symlink_ancestors(path)?
+    let info: gofs.Info = try {
+        gofs.lstat(path)?
+    } catch {
+        gofs.PathError { code, .. } => fail fault.Failed {
+            text: "inspect ledger ${gotext.quote(path)} after opening: lstat ${path}: ${gofs.errno_text(code)}",
+        },
+    }
+    if info.is_symlink() {
+        fail fault.Failed { text: "ledger path ${gotext.quote(path)} is a symlink" }
+    }
+    if !info.is_regular() {
+        fail fault.Failed { text: "ledger ${gotext.quote(path)} is not a regular file" }
+    }
+    if expected_file_info is .Some(expected) {
+        if !gofs.same_file(expected, info) {
+            fail fault.Failed { text: "ledger ${gotext.quote(path)} changed while opening" }
+        }
+    }
+
+    let opened: gofs.Info = try {
+        gofs.fstat(file, path)?
+    } catch {
+        gofs.PathError { code, .. } => fail fault.Failed {
+            text: "stat ledger ${gotext.quote(path)}: stat ${path}: ${gofs.errno_text(code)}",
+        },
+    }
+    if !opened.is_regular() {
+        fail fault.Failed { text: "ledger ${gotext.quote(path)} is not a regular file" }
+    }
+    if !gofs.same_file(info, opened) {
+        fail fault.Failed { text: "ledger ${gotext.quote(path)} changed while opening" }
+    }
+
+    let parent_path = gofs.dir(path)
+    let current_parent: gofs.Info = try {
+        gofs.stat(parent_path)?
+    } catch {
+        gofs.PathError { code, .. } => fail fault.Failed {
+            text: "stat ledger parent ${gotext.quote(parent_path)} after opening: stat ${parent_path}: ${gofs.errno_text(code)}",
+        },
+    }
+    if !gofs.same_file(expected_parent_info, current_parent) {
+        fail fault.Failed { text: "ledger parent ${gotext.quote(parent_path)} changed while opening" }
+    }
+    if opened.nlink != 1 {
+        fail fault.Failed { text: "ledger ${gotext.quote(path)} must have link count 1" }
+    }
+
+    let resolved_now = resolve_ledger_path(path)?
+    if resolved_now != expected_resolved_path {
+        fail fault.Failed { text: "ledger path ${gotext.quote(path)} changed while opening" }
+    }
+    reject_inside_repo(resolved_now, resolved_repo)?
+}

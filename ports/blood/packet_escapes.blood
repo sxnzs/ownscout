@@ -1,0 +1,61 @@
+// The JSON Unicode-escape precheck for strict packet decoding.
+namespace nodepacket
+
+priv fn packet_valid_unicode_escapes(data: [u8]) -> bool {
+    let index: u64 = 0
+    while index < data.len() {
+        if data[index] != '\\' {
+            index += 1
+            continue
+        }
+        index += 1
+        if index >= data.len() || data[index] != 'u' {
+            index += 1
+            continue
+        }
+        let value = match packet_hex_escape(data, index + 1) {
+            .Some(v) => v,
+            .None => return false,
+        }
+        index += 4
+        if value >= 0xdc00 && value <= 0xdfff {
+            return false
+        }
+        if value >= 0xd800 && value <= 0xdbff {
+            if index + 6 >= data.len() || data[index + 1] != '\\' || data[index + 2] != 'u' {
+                return false
+            }
+            let low = match packet_hex_escape(data, index + 3) {
+                .Some(v) => v,
+                .None => return false,
+            }
+            if low < 0xdc00 || low > 0xdfff {
+                return false
+            }
+            index += 6
+        }
+        index += 1
+    }
+    true
+}
+
+priv fn packet_hex_escape(data: [u8], start: u64) -> Option<u32> {
+    if start > data.len() || data.len() - start < 4 {
+        return .None
+    }
+    let value: u32 = 0
+    for k in 0..4 {
+        let digit = data[start + k]
+        let nibble: u32 = if digit >= '0' && digit <= '9' {
+            (digit - '0').to_u32()
+        } else if digit >= 'a' && digit <= 'f' {
+            (digit - 'a').to_u32() + 10
+        } else if digit >= 'A' && digit <= 'F' {
+            (digit - 'A').to_u32() + 10
+        } else {
+            return .None
+        }
+        value = (value << 4) | nibble
+    }
+    .Some(value)
+}

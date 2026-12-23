@@ -1,0 +1,29 @@
+// ASCII-name case folding for Go-compatible field-name matching.
+namespace gotext
+
+/// Compares text with an ASCII name the way Go's strings.EqualFold does.
+pub fn equal_fold_ascii(text: str, name: str) -> bool {
+    let ti: u64 = 0
+    let ni: u64 = 0
+    while ti < text.len() && ni < name.len() {
+        let d = std.text.decode_char(text, ti)
+        if fold_ascii_run(d.c) != fold_ascii_run(name.byte(ni).to_u32()) {
+            return false
+        }
+        ti += d.len
+        ni += 1
+    }
+    ti == text.len() && ni == name.len()
+}
+
+priv fn fold_ascii_run(c: u32) -> u32 {
+    if c >= 'A' && c <= 'Z' {
+        c + 32
+    } else if c == 0x017F {
+        's'
+    } else if c == 0x212A {
+        'k'
+    } else {
+        c
+    }
+}

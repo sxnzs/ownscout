@@ -1,0 +1,61 @@
+// JSON string encoding that matches Go's encoding/json with HTML escaping on.
+namespace gojson
+
+/// Appends `s` as a quoted JSON string, escaping like Go's JSON encoder.
+pub fn push_string(mut out: str, s: str) {
+    out.push("\"")
+    for c in s.chars() {
+        gojson_push_char(mut out, c)
+    }
+    out.push("\"")
+}
+
+/// Appends a JSON array of strings, `[]` when empty.
+pub fn push_strings(mut out: str, items: Vec<str>) {
+    out.push("[")
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        push_string(mut out, items[i])
+    }
+    out.push("]")
+}
+
+priv fn gojson_push_char(mut out: str, c: u32) {
+    if c == '"' {
+        out.push("\\\"")
+    } else if c == '\\' {
+        out.push("\\\\")
+    } else if c == 8 {
+        out.push("\\b")
+    } else if c == 12 {
+        out.push("\\f")
+    } else if c == '\n' {
+        out.push("\\n")
+    } else if c == '\r' {
+        out.push("\\r")
+    } else if c == '\t' {
+        out.push("\\t")
+    } else if c == '<' {
+        out.push("\\u003c")
+    } else if c == '>' {
+        out.push("\\u003e")
+    } else if c == '&' {
+        out.push("\\u0026")
+    } else if c == 0x2028 {
+        out.push("\\u2028")
+    } else if c == 0x2029 {
+        out.push("\\u2029")
+    } else if c < 0x20 {
+        out.push("\\u00")
+        out.push_scalar(gojson_hex_digit(c >> 4))
+        out.push_scalar(gojson_hex_digit(c & 0xF))
+    } else {
+        out.push_scalar(c)
+    }
+}
+
+priv fn gojson_hex_digit(n: u32) -> u32 {
+    if n < 10 { 48 + n } else { 87 + n }
+}

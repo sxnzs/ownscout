@@ -1,0 +1,303 @@
+// Tests for ledger record encoding, validation and line decoding.
+namespace ledger
+
+priv const LEDGER_TEST_SEED_LINE: str = "{\"schema_version\":\"ownscout-ledger-v1\",\"seq\":1,\"prev_record_hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"record_hash\":\"15f1081bbfe69a07da19cc3ae59930638980bb944be90ac1e2db2726cad63ed6\",\"envelope_sha256\":\"2c4f1e238788baeeb21f070e98a4bae098218439c1bdbd5f5df4e8f74df710d3\",\"packet_binding_sha256\":\"63d0897ae0c01ee58180a5240dfeea403d99a9d7f6d42e079af6330e8e7267ca\",\"ownscout_version\":\"0.1.0\",\"node_results\":[{\"node_id\":\"build\",\"status\":\"evidence_current\"}]}"
+
+priv const LEDGER_TEST_ZERO: str = "0000000000000000000000000000000000000000000000000000000000000000"
+
+priv fn ledger_record_test_seed_record() -> Record {
+    let results: Vec<NodeResult> = []
+    results.push(NodeResult { node_id: "build", status: "evidence_current" })
+    Record {
+        schema_version: "ownscout-ledger-v1",
+        seq: 1,
+        prev_record_hash: LEDGER_TEST_ZERO,
+        record_hash: "15f1081bbfe69a07da19cc3ae59930638980bb944be90ac1e2db2726cad63ed6",
+        envelope_sha256: "2c4f1e238788baeeb21f070e98a4bae098218439c1bdbd5f5df4e8f74df710d3",
+        packet_binding_sha256: "63d0897ae0c01ee58180a5240dfeea403d99a9d7f6d42e079af6330e8e7267ca",
+        ownscout_version: "0.1.0",
+        node_results: results,
+    }
+}
+
+priv fn ledger_record_test_valid_nested_json(seq: u64) -> str {
+    "{\"schema_version\":\"ownscout-ledger-v1\",\"seq\":${seq},\"prev_record_hash\":\"${LEDGER_TEST_ZERO}\",\"record_hash\":\"${LEDGER_TEST_ZERO}\",\"envelope_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"packet_binding_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"ownscout_version\":\"v\",\"node_results\":[{\"node_id\":\"node\",\"status\":\"failed\",\"reason\":\"because\"}]}"
+}
+
+priv fn ledger_record_test_error(data: [u8]) -> str {
+    try {
+        let _ = validate_ledger(data)?
+        ""
+    } catch {
+        fault.Failed { text } => text
+    }
+}
+
+priv fn ledger_record_test_text_error(text: str) -> str {
+    let data = std.bytes.of_str(text)
+    ledger_record_test_error(data.view_of())
+}
+
+priv fn ledger_record_test_with_byte(prefix: str, byte: u8, suffix: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(prefix)
+    out.push_byte(byte)
+    out.push_str(suffix)
+    out
+}
+
+priv fn ledger_record_test_trim_newline(text: str) -> str {
+    if text.len() > 0 && text.byte(text.len() - 1) == '\n' {
+        text[0..text.len() - 1].clone()
+    } else {
+        text.clone()
+    }
+}
+
+priv fn ledger_record_test_contains_ci(text: str, want: str) -> bool {
+    std.text.lower(text).contains(std.text.lower(want))
+}
+
+priv fn ledger_record_test_decode_error(text: str) -> str {
+    let data = std.bytes.of_str(ledger_record_test_trim_newline(text))
+    try {
+        let _ = ledger_decode_record(data.view_of())?
+        ""
+    } catch {
+        fault.Failed { text: message } => message
+    }
+}
+
+test "encode_record matches JSON marshaling of a valid seed record" {
+    let record = ledger_record_test_seed_record()
+    assert encode_record(record) == LEDGER_TEST_SEED_LINE
+}
+
+test "encode_record omits an empty reason and keeps other fields" {
+    let record = ledger_record_test_seed_record()
+    record.node_results[0].reason = ""
+    assert hash_record(record) == "15f1081bbfe69a07da19cc3ae59930638980bb944be90ac1e2db2726cad63ed6"
+    let with_reason = ledger_record_test_seed_record()
+    with_reason.node_results[0].reason = "approval"
+    let encoded = encode_record(with_reason)
+    assert encoded.contains("\"reason\":\"approval\"")
+}
+
+test "hash_record hashes the canonical encoding without record_hash" {
+    let record = ledger_record_test_seed_record()
+    assert hash_record(record) == "15f1081bbfe69a07da19cc3ae59930638980bb944be90ac1e2db2726cad63ed6"
+}
+
+test "validate_sha256 accepts lowercase hex and rejects other values" {
+    let good = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    validate_sha256("field", good)?
+    let short = try { validate_sha256("field", "abc")?; "no error" } catch { fault.Failed { text } => text }
+    assert short == "field must be exactly 64 lowercase hexadecimal characters"
+    let upper = try {
+        validate_sha256("field", "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef")?
+        "no error"
+    } catch {
+        fault.Failed { text } => text
+    }
+    assert upper == "field must be exactly 64 lowercase hexadecimal characters"
+}
+
+test "validate_record accepts the seed record and reports ordered failures" {
+    let record = ledger_record_test_seed_record()
+    validate_record(record, 1, LEDGER_TEST_ZERO)?
+    let bad_schema = ledger_record_test_seed_record()
+    bad_schema.schema_version = "v2"
+    let e1 = try { validate_record(bad_schema, 1, LEDGER_TEST_ZERO)?; "" } catch { fault.Failed { text } => text }
+    assert e1 == "schema_version must be \"ownscout-ledger-v1\""
+    let bad_seq = ledger_record_test_seed_record()
+    bad_seq.seq = 2
+    let e2 = try { validate_record(bad_seq, 1, LEDGER_TEST_ZERO)?; "" } catch { fault.Failed { text } => text }
+    assert e2 == "seq 2 does not follow expected sequence 1"
+    let bad_prev = ledger_record_test_seed_record()
+    bad_prev.prev_record_hash = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    let e3 = try { validate_record(bad_prev, 1, LEDGER_TEST_ZERO)?; "" } catch { fault.Failed { text } => text }
+    assert e3 == "prev_record_hash does not match hash chain"
+    let bad_hash = ledger_record_test_seed_record()
+    bad_hash.record_hash = "xyz"
+    let e4 = try { validate_record(bad_hash, 1, LEDGER_TEST_ZERO)?; "" } catch { fault.Failed { text } => text }
+    assert e4 == "record_hash must be exactly 64 lowercase hexadecimal characters"
+    let bad_status = ledger_record_test_seed_record()
+    bad_status.node_results[0].status = "pending"
+    let e5 = try { validate_record(bad_status, 1, LEDGER_TEST_ZERO)?; "" } catch { fault.Failed { text } => text }
+    assert e5 == "node_results[0]: status \"pending\" is invalid"
+    let bad_id = ledger_record_test_seed_record()
+    bad_id.node_results[0].node_id = ".bad"
+    let e6 = try { validate_record(bad_id, 1, LEDGER_TEST_ZERO)?; "" } catch { fault.Failed { text } => text }
+    assert e6 == "node_results[0]: node_id: must start with an ASCII alphanumeric character"
+}
+
+test "validate_ledger accepts the empty ledger and one valid record" {
+    let empty: [u8] = b""
+    let empty_chain = validate_ledger(empty)?
+    assert empty_chain.records == 0
+    assert empty_chain.tip == ""
+    let text = "${LEDGER_TEST_SEED_LINE}\n"
+    let data = std.bytes.of_str(text)
+    let chain = validate_ledger(data.view_of())?
+    assert chain.records == 1
+    assert chain.tip == "15f1081bbfe69a07da19cc3ae59930638980bb944be90ac1e2db2726cad63ed6"
+}
+
+test "validate_ledger trims white space and a trailing CR before decoding" {
+    let text = "  \t${LEDGER_TEST_SEED_LINE}\r\n"
+    let data = std.bytes.of_str(text)
+    let chain = validate_ledger(data.view_of())?
+    assert chain.records == 1
+    let blank = ledger_record_test_text_error("   \n")
+    assert blank == "empty or blank line"
+    let no_lf = ledger_record_test_text_error(LEDGER_TEST_SEED_LINE)
+    assert no_lf == "nonempty ledger must end with LF"
+}
+
+test "validate_ledger rejects a line over the scanner buffer limit" {
+    let line: Vec<u8> = []
+    for _ in 0..MAX_RECORD_SIZE + 1 {
+        line.push('a')
+    }
+    line.push('\n')
+    let got = ledger_record_test_error(line.view_of())
+    assert got == "read line: bufio.Scanner: token too long"
+}
+
+// Ported from TestOpenRejectsInvalidLedgerLines.
+test "invalid ledger lines are rejected" {
+    let valid = "${LEDGER_TEST_SEED_LINE}\n"
+    let valid_line = LEDGER_TEST_SEED_LINE
+    let hash_bad = valid.replace(
+        "\"prev_record_hash\":\"${LEDGER_TEST_ZERO}\"",
+        "\"prev_record_hash\":\"9999999999999999999999999999999999999999999999999999999999999999\"",
+    )
+    let cases: Vec<(str, str)> = [
+        ("{\"schema_version\":\n", "malformed JSON"),
+        (valid.replace("\"seq\":1", "\"extra\":1,\"seq\":1"), "unknown JSON field"),
+        (valid.replace("\"seq\":1", "\"seq\":1,\"seq\":1"), "duplicate JSON field"),
+        (valid.replace("\"seq\":1", "\"Seq\":1"), "non-canonical JSON field"),
+        (valid.replace("\"seq\":1", "\"seq\":2"), "seq 2 does not follow expected sequence 1"),
+        (hash_bad, "prev_record_hash does not match hash chain"),
+        ("${valid_line} {}\n", "trailing data"),
+        ("${valid_line}\n\n", "empty or blank line"),
+        (valid_line, "end with LF"),
+    ]
+    for (data, want) in cases {
+        let got = ledger_record_test_text_error(data)
+        assert ledger_record_test_contains_ci(got, want)
+    }
+}
+
+// Ported from TestDecodeRecordRejectsInvalidNestedJSONKeys.
+test "decode_record rejects invalid nested JSON keys" {
+    let valid = "${ledger_record_test_valid_nested_json(1)}\n"
+    let cases: Vec<(str, str)> = [
+        (valid.replace("\"node_id\":\"node\"", "\"Node_ID\":\"node\""), "non-canonical"),
+        (valid.replace("\"status\":\"failed\"", "\"extra\":true,\"status\":\"failed\""), "unknown"),
+        (valid.replace("\"node_id\":\"node\"", "\"node_id\":\"node\",\"node_id\":\"node\""), "duplicate"),
+    ]
+    for (data, want) in cases {
+        let got = ledger_record_test_decode_error(data)
+        assert ledger_record_test_contains_ci(got, want)
+    }
+}
+
+test "edge ledger fixtures and malformed trailing data match the reference" {
+    let seed = LEDGER_TEST_SEED_LINE
+    let cases: Vec<(str, str)> = [
+        ("[1,2]\n", "line 1: record must be a JSON object"),
+        ("${seed.replace("\"schema_version\"", "\"SCHEMA_VERSION\"")}\n", "line 1: malformed JSON: non-canonical JSON field \"SCHEMA_VERSION\"; use \"schema_version\""),
+        ("${seed.replace("\"seq\":1", "\"seq\":1,\"seq\":1")}\n", "line 1: malformed JSON: duplicate JSON field \"seq\""),
+        ("${seed.replace("\"node_results\":[{\"node_id\":\"build\",\"status\":\"evidence_current\"}]", "\"node_results\":{\"a\":1}")}\n", "line 1: malformed JSON: node_results must be an array"),
+        ("${seed.replace("{\"node_id\":\"build\",\"status\":\"evidence_current\"}", "7")}\n", "line 1: malformed JSON: node result must be a JSON object"),
+        ("${seed.replace("\"node_id\":\"build\"", "\"NODE_ID\":\"build\"")}\n", "line 1: malformed JSON: non-canonical JSON field \"NODE_ID\"; use \"node_id\""),
+        ("${seed.replace("\"seq\":1", "\"seq\":\"1\"")}\n", "line 1: malformed record: json: cannot unmarshal string into Go struct field Record.seq of type uint64"),
+        ("${seed.replace("\"seq\":1", "\"seq\":1.5")}\n", "line 1: malformed record: json: cannot unmarshal number 1.5 into Go struct field Record.seq of type uint64"),
+        ("${seed.replace("\"seq\":1", "\"seq\":18446744073709551616")}\n", "line 1: malformed record: json: cannot unmarshal number 18446744073709551616 into Go struct field Record.seq of type uint64"),
+        ("${seed.replace("\"seq\":1", "\"seq\":null")}\n", "line 1: seq 0 does not follow expected sequence 1"),
+        ("${seed.replace("\"schema_version\":\"ownscout-ledger-v1\"", "\"schema_version\":1")}\n", "line 1: malformed record: json: cannot unmarshal number into Go struct field Record.schema_version of type string"),
+        ("${seed.replace("\"status\":\"evidence_current\"", "\"status\":\"bogus\"")}\n", "line 1: node_results[0]: status \"bogus\" is invalid"),
+        ("${seed.replace("\"node_id\":\"build\",\"status\":\"evidence_current\"", "\"node_id\":\"build\",\"status\":\"evidence_current\"},{\"node_id\":\"build\",\"status\":\"evidence_current\"")}\n", "line 1: duplicate node_id \"build\""),
+        ("${seed.replace("\"record_hash\":\"15f1081bbfe69a07da19cc3ae59930638980bb944be90ac1e2db2726cad63ed6\"", "\"record_hash\":\"0000000000000000000000000000000000000000000000000000000000000000\"")}\n", "line 1: record_hash does not match canonical record"),
+        ("${seed} {}\n", "line 1: trailing data"),
+        ("${seed} {\n", "line 1: trailing data: unexpected EOF"),
+        ("${seed} {\"a\":\n", "line 1: trailing data: unexpected EOF"),
+        ("${seed} [1,\n", "line 1: trailing data: unexpected EOF"),
+        ("${seed} tru\n", "line 1: trailing data: unexpected EOF"),
+        ("${seed} {,\n", "line 1: trailing data: invalid character ',' looking for beginning of object key string"),
+        ("${seed} {[:\n", "line 1: trailing data: invalid character '[' looking for beginning of object key string"),
+        ("${seed} {\"a\" 1}\n", "line 1: trailing data: invalid character '1' after object key"),
+        ("${seed} {\"a\":1,}\n", "line 1: trailing data: invalid character '}' looking for beginning of object key string"),
+        ("${seed} [1,]\n", "line 1: trailing data: invalid character ']' looking for beginning of value"),
+        ("${seed} {\"a\":}\n", "line 1: trailing data: invalid character '}' looking for beginning of value"),
+        ("${seed} {\"a\":1]\n", "line 1: trailing data: invalid character ']' after object key:value pair"),
+        ("${seed} {\"a\":\"\\q\"}\n", "line 1: trailing data: invalid character 'q' in string escape code"),
+        ("${seed}\n\n", "empty or blank line"),
+    ]
+    for (data, want) in cases {
+        let got = ledger_record_test_text_error(data)
+        assert got == want
+    }
+}
+
+test "ledger bytes may be invalid UTF-8 and unicode spaces trim" {
+    let only = ledger_record_test_with_byte("", 0xff, "\n")
+    assert ledger_record_test_error(only.view_of())
+        == "line 1: malformed JSON: invalid character 'ÿ' looking for beginning of value"
+    let before = ledger_record_test_with_byte("", 0xff, "${LEDGER_TEST_SEED_LINE}\n")
+    assert ledger_record_test_error(before.view_of())
+        == "line 1: malformed JSON: invalid character 'ÿ' looking for beginning of value"
+    let after = ledger_record_test_with_byte(LEDGER_TEST_SEED_LINE, 0xff, "\n")
+    assert ledger_record_test_error(after.view_of())
+        == "line 1: trailing data: invalid character 'ÿ' looking for beginning of value"
+    let b = std.text.from_scalar(0x00a0)
+    let e = std.text.from_scalar(0x2003)
+    let padded = "${b}${LEDGER_TEST_SEED_LINE}${e}\r\n"
+    assert ledger_record_test_text_error(padded) == ""
+    assert ledger_record_test_text_error("${b}${e}\n") == "empty or blank line"
+    let status_prefix = LEDGER_TEST_SEED_LINE.replace(
+        "\"status\":\"evidence_current\"}]}",
+        "\"status\":\"evidence_",
+    )
+    let bad_status = ledger_record_test_with_byte(status_prefix, 0xff, "_current\"}]}\n")
+    let bad_status_error = ledger_record_test_error(bad_status.view_of())
+    assert bad_status_error == "line 1: node_results[0]: status \"evidence_\u{fffd}_current\" is invalid"
+}
+
+test "decode_record reports fixture shape errors" {
+    assert ledger_record_test_text_error("[1,2]\n") == "line 1: record must be a JSON object"
+    let seq_string = LEDGER_TEST_SEED_LINE.replace("\"seq\":1", "\"seq\":\"1\"")
+    assert ledger_record_test_text_error("${seq_string}\n")
+        == "line 1: malformed record: json: cannot unmarshal string into Go struct field Record.seq of type uint64"
+    let nested = ledger_record_test_valid_nested_json(1).replace("{\"node_id\":\"node\"", "{\"node_id\":1")
+    assert ledger_record_test_text_error("${nested}\n")
+        == "line 1: malformed record: json: cannot unmarshal number into Go struct field NodeResult.node_results.node_id of type string"
+    let results_object = LEDGER_TEST_SEED_LINE.replace("\"node_results\":[{\"node_id\":\"build\",\"status\":\"evidence_current\"}]", "\"node_results\":{}")
+    assert ledger_record_test_text_error("${results_object}\n")
+        == "line 1: malformed JSON: node_results must be an array"
+    let result_scalar = LEDGER_TEST_SEED_LINE.replace("{\"node_id\":\"build\",\"status\":\"evidence_current\"}", "7")
+    assert ledger_record_test_text_error("${result_scalar}\n")
+        == "line 1: malformed JSON: node result must be a JSON object"
+    let garbage = ledger_record_test_text_error("not a ledger record\n")
+    assert garbage == "line 1: malformed JSON: invalid character 'o' in literal null (expecting 'u')"
+}
+
+// Expected values come from `ownscout ledger verify`, whose JSON scanner stops at 10,000 levels.
+test "deep nesting is refused without exhausting the stack" {
+    let seed = LEDGER_TEST_SEED_LINE
+    for (open, close) in [("[", "]"), ("{\"a\":", "}")] {
+        let kind = if open == "[" { "array" } else { "object" }
+        let shallow = "${std.text.repeat(open, 9999)}1${std.text.repeat(close, 9999)}"
+        assert ledger_record_test_text_error("${seed.replace("\"seq\":1", "\"seq\":$shallow")}\n")
+            == "line 1: malformed record: json: cannot unmarshal $kind into Go struct field Record.seq of type uint64"
+        let deep = "${std.text.repeat(open, 10000)}1${std.text.repeat(close, 10000)}"
+        assert ledger_record_test_text_error("${seed.replace("\"seq\":1", "\"seq\":$deep")}\n")
+            == "line 1: malformed record: invalid character '${open[0..1]}' exceeded max depth"
+    }
+    assert ledger_record_test_text_error("$seed ${std.text.repeat("[", 60000)}\n")
+        == "line 1: trailing data: invalid character '[' exceeded max depth"
+    assert ledger_record_test_text_error("$seed 1e9999\n") == "line 1: trailing data"
+    assert ledger_record_test_text_error("$seed {]:1}\n")
+        == "line 1: trailing data: invalid character ']' looking for beginning of object key string"
+}

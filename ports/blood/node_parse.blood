@@ -1,0 +1,220 @@
+// Strict node-envelope-v1 JSON parsing over the shared Go-compatible decoder.
+namespace node
+
+/// Decodes exactly one required-field envelope object, rejecting duplicates and trailing data.
+pub fn parse_envelope(data: [u8]) -> Envelope fails { fault.Failed } {
+    if data.len() > MAX_INPUT_BYTES {
+        fail fault.Failed { text: "envelope exceeds $MAX_INPUT_BYTES byte input limit" }
+    }
+    if !std.bytes.is_valid_utf8(data) {
+        fail fault.Failed { text: "envelope is not valid UTF-8" }
+    }
+    let decoder = gojson.Decoder.new(data)
+    let env = try {
+        node_parse_envelope_object(mut decoder)?
+    } catch {
+        fault.Failed { text } => fail fault.Failed { text: "parse envelope: $text" }
+    }
+    let trailing = node_parse_trailing(mut decoder)
+    if trailing != "" {
+        fail fault.Failed { text: trailing }
+    }
+    validate_limits(env)?
+    if env.nodes.len() == 0 {
+        fail fault.Failed { text: "nodes must contain at least one node" }
+    }
+    env
+}
+
+priv fn node_parse_trailing(mut decoder: gojson.Decoder) -> str {
+    try {
+        let _ = decoder.token()?
+        "trailing JSON after envelope"
+    } catch {
+        fault.Failed { text } => if text == "EOF" {
+            ""
+        } else {
+            "trailing data after envelope: $text"
+        }
+    }
+}
+
+priv fn node_parse_envelope_object(mut decoder: gojson.Decoder) -> Envelope fails { fault.Failed } {
+    node_parse_expect(mut decoder, '{')?
+    let env = Envelope {}
+    let seen = Set.new<str>()
+    while decoder.more() {
+        let key = node_parse_string(mut decoder)?
+        if !seen.insert(key.clone()) {
+            fail fault.Failed { text: "duplicate JSON object key ${gotext.quote(key)}" }
+        }
+        if key == "schema_version" {
+            env.schema_version = node_parse_string_field(mut decoder, key)?
+        } else if key == "envelope_id" {
+            env.envelope_id = node_parse_string_field(mut decoder, key)?
+        } else if key == "packet_id" {
+            env.packet_id = node_parse_string_field(mut decoder, key)?
+        } else if key == "packet_binding_sha256" {
+            env.packet_binding_sha256 = node_parse_string_field(mut decoder, key)?
+        } else if key == "nodes" {
+            env.nodes = node_parse_nodes_field(mut decoder)?
+        } else {
+            fail fault.Failed { text: "unknown field ${gotext.quote(key)}" }
+        }
+    }
+    node_parse_expect(mut decoder, '}')?
+    let names: Vec<str> = [
+        "envelope_id",
+        "nodes",
+        "packet_binding_sha256",
+        "packet_id",
+        "schema_version",
+    ]
+    if seen.len() != names.len() {
+        fail fault.Failed { text: node_parse_missing(seen, names) }
+    }
+    env
+}
+
+priv fn node_parse_node_object(mut decoder: gojson.Decoder) -> Node fails { fault.Failed } {
+    node_parse_expect(mut decoder, '{')?
+    let node = Node {}
+    let seen = Set.new<str>()
+    while decoder.more() {
+        let key = node_parse_string(mut decoder)?
+        if !seen.insert(key.clone()) {
+            fail fault.Failed { text: "duplicate JSON object key ${gotext.quote(key)}" }
+        }
+        if key == "node_id" {
+            node.node_id = node_parse_string_field(mut decoder, key)?
+        } else if key == "depends_on" {
+            node.depends_on = node_parse_strings_field(mut decoder, key)?
+        } else if key == "verifier" {
+            node.verifier = node_parse_string_field(mut decoder, key)?
+        } else if key == "evidence_ids" {
+            node.evidence_ids = node_parse_strings_field(mut decoder, key)?
+        } else {
+            fail fault.Failed { text: "unknown field ${gotext.quote(key)}" }
+        }
+    }
+    node_parse_expect(mut decoder, '}')?
+    let names: Vec<str> = ["depends_on", "evidence_ids", "node_id", "verifier"]
+    if seen.len() != names.len() {
+        fail fault.Failed { text: node_parse_missing(seen, names) }
+    }
+    node
+}
+
+priv fn node_parse_missing(seen: Set<str>, names: Vec<str>) -> str {
+    let out = "missing required fields: ["
+    let first = true
+    for name in names {
+        if !seen.contains_str(name) {
+            if !first {
+                out.push(" ")
+            }
+            first = false
+            out.push(name)
+        }
+    }
+    out.push("]")
+    out
+}
+
+priv fn node_parse_nodes_field(mut decoder: gojson.Decoder) -> Vec<Node> fails { fault.Failed } {
+    try {
+        node_parse_nodes_array(mut decoder)?
+    } catch {
+        fault.Failed { text } => fail fault.Failed { text: "nodes: $text" }
+    }
+}
+
+priv fn node_parse_nodes_array(mut decoder: gojson.Decoder) -> Vec<Node> fails { fault.Failed } {
+    node_parse_expect(mut decoder, '[')?
+    let nodes = Vec.new<Node>()
+    let count: u64 = 0
+    while decoder.more() {
+        if count >= MAX_NODES {
+            fail fault.Failed { text: "array exceeds $MAX_NODES element limit" }
+        }
+        let node = try {
+            node_parse_node_object(mut decoder)?
+        } catch {
+            fault.Failed { text } => fail fault.Failed { text: "element $count: $text" }
+        }
+        nodes.push(node)
+        count += 1
+    }
+    node_parse_expect(mut decoder, ']')?
+    nodes
+}
+
+priv fn node_parse_strings_field(mut decoder: gojson.Decoder, key: str) -> Vec<str> fails { fault.Failed } {
+    try {
+        node_parse_strings_array(mut decoder)?
+    } catch {
+        fault.Failed { text } => fail fault.Failed { text: "${key}: $text" }
+    }
+}
+
+priv fn node_parse_strings_array(mut decoder: gojson.Decoder) -> Vec<str> fails { fault.Failed } {
+    node_parse_expect(mut decoder, '[')?
+    let values = Vec.new<str>()
+    let count: u64 = 0
+    while decoder.more() {
+        if count >= MAX_REFERENCES_PER_NODE {
+            fail fault.Failed { text: "array exceeds $MAX_REFERENCES_PER_NODE element limit" }
+        }
+        let value = try {
+            node_parse_string(mut decoder)?
+        } catch {
+            fault.Failed { text } => fail fault.Failed { text: "element $count: $text" }
+        }
+        values.push(value)
+        count += 1
+    }
+    node_parse_expect(mut decoder, ']')?
+    values
+}
+
+priv fn node_parse_string_field(mut decoder: gojson.Decoder, key: str) -> str fails { fault.Failed } {
+    try {
+        node_parse_string(mut decoder)?
+    } catch {
+        fault.Failed { text } => fail fault.Failed { text: "${key}: $text" }
+    }
+}
+
+priv fn node_parse_string(mut decoder: gojson.Decoder) -> str fails { fault.Failed } {
+    let token = decoder.token()?
+    match token {
+        .Text(value) => value,
+        _ => {
+            fail fault.Failed { text: "expected a JSON string" }
+        }
+    }
+}
+
+priv fn node_parse_expect(mut decoder: gojson.Decoder, want: u8) fails { fault.Failed } {
+    let token = decoder.token()?
+    let matches = match token {
+        .Open(c) => c == want,
+        .Close(c) => c == want,
+        _ => false,
+    }
+    if !matches {
+        fail fault.Failed { text: "expected JSON delimiter ${node_parse_delim_name(want)}" }
+    }
+}
+
+priv fn node_parse_delim_name(want: u8) -> str {
+    if want == '{' {
+        "\"{\""
+    } else if want == '}' {
+        "\"}\""
+    } else if want == '[' {
+        "\"[\""
+    } else {
+        "\"]\""
+    }
+}

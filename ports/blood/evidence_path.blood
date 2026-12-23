@@ -1,0 +1,129 @@
+// Evidence path validation and regular-file reads for packet verification.
+namespace evidence
+
+/// Rejects unsafe evidence paths and returns the cleaned path under root.
+pub fn safe_evidence_path(root: str, raw_path: str) -> str needs { std.os.Libc } fails { fault.Failed } {
+    if raw_path == "" {
+        fail fault.Failed { text: "evidence path is empty" }
+    }
+    if gofs.is_abs(raw_path) {
+        fail fault.Failed {
+            text: "evidence path ${gotext.quote(raw_path)} must be repository-relative",
+        }
+    }
+    let parts = raw_path.split("/")
+    for part in parts {
+        if part == ".." {
+            fail fault.Failed {
+                text: "evidence path ${gotext.quote(raw_path)} contains a parent component",
+            }
+        }
+    }
+
+    let full_path = gofs.join(root, raw_path)
+    let rel = try {
+        gofs.rel(root, full_path)?
+    } catch {
+        fault.Failed { text } => fail fault.Failed {
+            text: "resolve evidence path ${gotext.quote(raw_path)}: ${text}",
+        },
+    }
+    if rel == ".." || rel.starts_with("../") {
+        fail fault.Failed {
+            text: "evidence path ${gotext.quote(raw_path)} is outside the repository",
+        }
+    }
+
+    let rel_parts = gofs.clean(rel).split("/")
+    let current = root.clone()
+    for part in rel_parts {
+        if part == "." || part == "" {
+            continue
+        }
+        current = gofs.join(current, part)
+        let info = try {
+            gofs.lstat(current)?
+        } catch {
+            gofs.PathError { op, path: failed_path, code } => fail fault.Failed {
+                text: "cannot access evidence path ${gotext.quote(raw_path)}: ${op} ${failed_path}: ${gofs.errno_text(code)}",
+            },
+        }
+        if info.is_symlink() {
+            fail fault.Failed {
+                text: "evidence path ${gotext.quote(raw_path)} contains a symlink",
+            }
+        }
+    }
+    full_path
+}
+
+/// Reads an evidence file only after its linked path and opened identity agree.
+pub fn read_regular_file(path: str) -> Vec<u8> needs { std.os.Libc } fails { fault.Failed } {
+    let info = try {
+        gofs.lstat(path)?
+    } catch {
+        gofs.PathError { op, path: failed_path, code } => fail fault.Failed {
+            text: "cannot read evidence file ${gotext.quote(path)}: ${op} ${failed_path}: ${gofs.errno_text(code)}",
+        },
+    }
+    if !info.is_regular() {
+        fail fault.Failed {
+            text: "evidence path ${gotext.quote(path)} is not a regular file",
+        }
+    }
+
+    let fd: std.os.Fd = try {
+        std.os.open(path, std.os.O_RDONLY, 0u32)?
+    } catch {
+        std.os.Errno { code } => fail fault.Failed {
+            text: "cannot read evidence file ${gotext.quote(path)}: open ${path}: ${gofs.errno_text(code)}",
+        },
+    }
+    defer std.os.close_quiet(move fd)
+    let opened = try {
+        gofs.fstat(fd, path)?
+    } catch {
+        gofs.PathError { op, path: failed_path, code } => fail fault.Failed {
+            text: "cannot stat evidence file ${gotext.quote(path)}: ${op} ${failed_path}: ${gofs.errno_text(code)}",
+        },
+    }
+    if !opened.is_regular() || !gofs.same_file(info, opened) {
+        fail fault.Failed {
+            text: "evidence path ${gotext.quote(path)} changed to a non-regular or different file",
+        }
+    }
+
+    let data: Vec<u8> = Vec.with_capacity_u8(evidence_read_capacity(opened.size))
+    let buffer: Vec<u8> = Vec.zeroed_u8(32 * 1024)
+    loop {
+        let got: Option<u64> = try {
+            Option.Some(fd.read(mut buffer.slice_mut(0, buffer.len()))?)
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR {
+                    Option.None
+                } else {
+                    fail fault.Failed {
+                        text: "cannot read evidence file ${gotext.quote(path)}: read ${path}: ${gofs.errno_text(code)}",
+                    }
+                }
+            },
+        }
+        let n: u64 = if got is .Some(count) { count } else { continue }
+        data.push_bytes(buffer[0..n])
+        if n == 0 {
+            break
+        }
+    }
+    data
+}
+
+priv fn evidence_read_capacity(size: i64) -> u64 {
+    if size < 512 {
+        return 512
+    }
+    if size > 8 << 20 {
+        return 8 << 20
+    }
+    size.to_u64() + 1
+}

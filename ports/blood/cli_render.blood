@@ -1,0 +1,94 @@
+// Rendering of CLI outcomes, usage errors, and command failures.
+namespace cli
+
+/// Renders an outcome as the exact text or JSON line the reference prints.
+pub fn render(outcome: Outcome, json: bool) -> str {
+    if json {
+        cli_render_json(outcome)
+    } else {
+        cli_render_human(outcome)
+    }
+}
+
+/// Renders a human usage failure exactly as the reference prints it.
+pub fn usage_text(message: str, next: str) -> str {
+    let out = ""
+    out.push("error: ")
+    out.push(message)
+    out.push("\nNext action: run '")
+    out.push(next)
+    out.push("'.\n")
+    out
+}
+
+/// Renders a usage failure as human text or as a JSON result line.
+pub fn usage_result(message: str, next: str, json: bool) -> str {
+    if json {
+        render(cli_usage_outcome(message, next), true)
+    } else {
+        usage_text(message, next)
+    }
+}
+
+/// Builds the exit-2 outcome for a command that failed with one detail.
+pub fn command_error(command: str, summary: str, detail: str, next: str) -> Outcome {
+    Outcome {
+        command: command.clone(),
+        ok: false,
+        summary: summary.clone(),
+        details: [detail.clone()],
+        next_action: next.clone(),
+        code: 2
+    }
+}
+
+priv fn cli_usage_outcome(message: str, next: str) -> Outcome {
+    Outcome {
+        command: "usage",
+        ok: false,
+        summary: message.clone(),
+        details: ["usage: ${next}"],
+        next_action: "Run '${next}'.",
+        code: 2
+    }
+}
+
+priv fn cli_render_human(outcome: Outcome) -> str {
+    let out = ""
+    if outcome.ok {
+        out.push("OK: ")
+    } else {
+        out.push("ERROR: ")
+    }
+    out.push(outcome.summary)
+    out.push("\n")
+    for i in 0..outcome.details.len() {
+        out.push("  - ")
+        out.push(outcome.details[i])
+        out.push("\n")
+    }
+    out.push("Next action: ")
+    out.push(outcome.next_action)
+    out.push("\n")
+    out
+}
+
+priv fn cli_render_json(outcome: Outcome) -> str {
+    let out = ""
+    out.push("{\"command\":")
+    gojson.push_string(mut out, outcome.command)
+    out.push(",\"ok\":")
+    if outcome.ok {
+        out.push("true")
+    } else {
+        out.push("false")
+    }
+    out.push(",\"summary\":")
+    gojson.push_string(mut out, outcome.summary)
+    out.push(",\"details\":")
+    gojson.push_strings(mut out, outcome.details)
+    out.push(",\"next_action\":")
+    gojson.push_string(mut out, outcome.next_action)
+    out.push("}\n")
+    out
+}

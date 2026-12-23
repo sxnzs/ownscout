@@ -1,0 +1,705 @@
+// Ported CLI, boundary and feature tests for the run dispatcher and packet commands.
+namespace cli
+
+priv const CLI_RUN_TEST_VALID: str = r#"{"packet_id":"packet-1","schema_version":"v1","repo_root":"testdata/repo","head_commit":"deadbeef","request_id":"request-1","issued_at":"2026-09-05T00:00:00Z","outcome":"complete","freshness":{"head_commit":"deadbeef","status":"current"},"authorization":{"level":"autonomous"},"budget":{"max_evidence":1,"used_evidence":1,"max_bytes":1000,"used_bytes":12},"evidence":[{"evidence_id":"evidence-1","kind":"source","path":"notes.txt","commit":"deadbeef","line_start":1,"line_end":2,"source":"test fixture","content_hash":"e49c81e2d2f84e259d40e2fb8192f3bcd198b355184845d76d8f58807d0d78ee","collected_at":"2026-09-05T00:00:00Z","verifier_status":"verified"}],"degradations":[],"provenance":{"tool":"test"},"packet_hash":"packet-hash"}"#
+priv const CLI_RUN_TEST_INVALID: str = r#"{"packet_id":"only-this-field"}"#
+priv const CLI_RUN_TEST_MALFORMED: str = r#"{not-json"#
+priv const CLI_RUN_TEST_HASH: str = "e49c81e2d2f84e259d40e2fb8192f3bcd198b355184845d76d8f58807d0d78ee"
+priv const CLI_RUN_TEST_ZEROS: str = "0000000000000000000000000000000000000000000000000000000000000000"
+priv const CLI_RUN_TEST_ALPHA: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const CLI_RUN_TEST_BETA: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+priv fn cli_run_test_close_result(move store: ledger.Store) -> str needs { std.os.Libc } {
+    try {
+        ledger.close(move store)?
+        "ok"
+    } catch {
+        ledger.Fault.Full => "ledger is full",
+        ledger.Fault.Invalid(text) => text,
+        ledger.Fault.Io(text) => text,
+    }
+}
+
+priv fn cli_run_test_seed_ledger(
+    root: str,
+    path: str,
+    repo: str,
+) -> ledger.Record needs { std.os.Libc } fails { ledger.Fault } {
+    let store = ledger.open(root, path, repo)?
+    let results: Vec<ledger.NodeResult> = [ledger.NodeResult {
+        node_id: "build",
+        status: "evidence_current",
+    }]
+    let record = try {
+        ledger.append(mut store, CLI_RUN_TEST_ALPHA, CLI_RUN_TEST_BETA, "0.1.0", results)?
+    } catch {
+        ledger.Fault.Full => {
+            let _ = cli_run_test_close_result(move store)
+            fail ledger.Fault.Full
+        },
+        ledger.Fault.Invalid(text) => {
+            let _ = cli_run_test_close_result(move store)
+            fail ledger.Fault.Invalid(text)
+        },
+        ledger.Fault.Io(text) => {
+            let _ = cli_run_test_close_result(move store)
+            fail ledger.Fault.Io(text)
+        },
+    }
+    ledger.close(move store)?
+    record
+}
+
+priv fn cli_run_test_run(args: Vec<str>, cwd: str) -> (u8, str) needs { std.os.Libc } {
+    let reply = cli.dispatch(args, cwd)
+    (reply.code, reply.text)
+}
+
+priv fn cli_run_test_exists(path: str) -> bool needs { std.os.Libc } {
+    try {
+        let _ = gofs.lstat(path)?
+        true
+    } catch {
+        gofs.PathError { .. } => false,
+    }
+}
+
+priv fn cli_run_test_json_stable(text: str, command: str, want_ok: bool) -> bool {
+    if text.len() == 0 || text.byte(0) != '{' || text.byte(text.len() - 1) != '\n' {
+        return false
+    }
+    let newlines: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == '\n' {
+            newlines += 1
+        }
+    }
+    if newlines != 1 {
+        return false
+    }
+    let ok_text = if want_ok { "\"ok\":true" } else { "\"ok\":false" }
+    text.contains("\"command\":\"${command}\"") &&
+        text.contains(ok_text) &&
+        text.contains("\"summary\":\"") &&
+        text.contains("\"details\":[") &&
+        text.contains("\"next_action\":\"")
+}
+
+priv fn cli_run_test_json_escape(want: str) -> str {
+    let escaped = want.replace("\\", "\\\\")
+    escaped.replace("\"", "\\\"")
+}
+
+priv fn cli_run_test_boundary(
+    args: Vec<str>,
+    cwd: str,
+    want_code: u8,
+    wants: Vec<str>,
+) needs { std.os.Libc } {
+    let command = "${args[0]} ${args[1]}"
+    let (code, output) = cli_run_test_run(args, cwd)
+    assert code == want_code
+    assert !output.contains("DO_NOT_PRINT")
+    assert output.contains("Next action:")
+    for want in wants {
+        assert output.contains(want)
+    }
+    let json_args = args.clone()
+    json_args.push("--json")
+    let (json_code, json_output) = cli_run_test_run(json_args, cwd)
+    assert json_code == want_code
+    assert !json_output.contains("DO_NOT_PRINT")
+    assert cli_run_test_json_stable(json_output, command, want_code == 0)
+    for want in wants {
+        assert json_output.contains(cli_run_test_json_escape(want))
+    }
+}
+
+priv fn cli_run_test_packet_with_path(packet: str, path: str) -> str {
+    packet.replace("\"path\":\"notes.txt\"", "\"path\":\"${path}\"")
+}
+
+priv fn cli_run_test_packet_with_hash(packet: str, hash: str) -> str {
+    packet.replace(CLI_RUN_TEST_HASH, hash)
+}
+
+priv fn cli_run_test_packet_outcome(outcome: str, degradations: bool) -> str {
+    let packet = CLI_RUN_TEST_VALID.replace("\"outcome\":\"complete\"", "\"outcome\":\"${outcome}\"")
+    if degradations {
+        packet.replace("\"degradations\":[]", "\"degradations\":[\"limited scope\"]")
+    } else {
+        packet
+    }
+}
+
+test "cli run help prints usage for every command shape" {
+    provide { std.sys.Host, std.os.Libc } {
+        let (c0, o0) = cli_run_test_run(["--help"], "/")
+        assert c0 == 0 && o0.contains("Usage:")
+        let (c1, o1) = cli_run_test_run(["contract", "validate", "--help"], "/")
+        assert c1 == 0 && o1.contains("Usage:")
+        let (c2, o2) = cli_run_test_run(["evidence", "verify", "--help"], "/")
+        assert c2 == 0 && o2.contains("Usage:")
+        let (c3, o3) = cli_run_test_run(["node", "verify", "--help"], "/")
+        assert c3 == 0 && o3.contains("Usage:")
+    }
+}
+
+test "cli run version and doctor print their exact text" {
+    provide { std.sys.Host, std.os.Libc } {
+        let (code, output) = cli_run_test_run(["version"], "/")
+        assert code == 0
+        assert output == "ownscout 0.1.0\n"
+        let (doctor_code, doctor_output) = cli_run_test_run(["doctor"], "/")
+        assert doctor_code == 0
+        assert doctor_output.contains("OwnScout doctor: ok")
+        assert doctor_output.contains("local-only mode")
+    }
+}
+
+test "cli run pins invalid usage outputs" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("cli-run-usage")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let empty_ledger = gofs.join(temp.path(), "ledger.jsonl")
+        std.sys.write_text(empty_ledger, "")?
+
+        let (code, output) = cli_run_test_run(["nope"], temp.path())
+        assert code == 2
+        assert output == "error: unknown command 'nope'\nNext action: run 'ownscout --help'.\n"
+
+        let (c1, o1) = cli_run_test_run(["contract", "validate"], temp.path())
+        assert c1 == 2
+        assert o1 == "error: missing required --packet <file>\nNext action: run 'ownscout contract validate --help'.\n"
+
+        let (c2, o2) = cli_run_test_run(["contract", "validate", "--packet", "x", "--wat"], temp.path())
+        assert c2 == 2
+        assert o2 == "error: unknown flag or argument '--wat'\nNext action: run 'ownscout contract validate --help'.\n"
+
+        let (c3, o3) = cli_run_test_run(["evidence", "verify", "--repo", "x"], temp.path())
+        assert c3 == 2
+        assert o3 == "error: both --repo <dir> and --packet <file> are required\nNext action: run 'ownscout evidence verify --help'.\n"
+
+        let (c4, o4) = cli_run_test_run(["doctor", "x"], temp.path())
+        assert c4 == 2
+        assert o4 == "error: doctor does not accept arguments\nNext action: run 'ownscout doctor --help'.\n"
+
+        let (c5, o5) = cli_run_test_run(["version", "x"], temp.path())
+        assert c5 == 2
+        assert o5 == "error: version does not accept arguments\nNext action: run 'ownscout version --help'.\n"
+
+        let (c6, o6) = cli_run_test_run(["doctor", "--help"], temp.path())
+        assert c6 == 0
+        assert o6 == "Usage: ownscout doctor\n\nChecks that the local CLI is ready.\n\nNext action: run this command without additional arguments.\n"
+
+        let (c7, o7) = cli_run_test_run(["version", "--help"], temp.path())
+        assert c7 == 0
+        assert o7 == "Usage: ownscout version\n\nPrints the OwnScout version.\n"
+
+        let (c8, o8) = cli_run_test_run(["node", "bind", "--bogus"], temp.path())
+        assert c8 == 2
+        assert o8 == "error: unknown flag or argument '--bogus'\nNext action: run 'ownscout node bind --help'.\n"
+
+        let (c9, o9) = cli_run_test_run(["evidence", "verify", "--bogus"], temp.path())
+        assert c9 == 2
+        assert o9 == "error: unknown flag or argument '--bogus'\nNext action: run 'ownscout evidence verify --help'.\n"
+
+        let (c10, o10) = cli_run_test_run(["ledger", "verify", "--bogus"], temp.path())
+        assert c10 == 2
+        assert o10 == "error: unknown flag or argument '--bogus'\nNext action: run 'ownscout ledger verify --help'.\n"
+
+        let (c11, o11) = cli_run_test_run(["ledger", "verify"], temp.path())
+        assert c11 == 2
+        assert o11 == "error: missing required --ledger value\nNext action: run 'ownscout ledger verify --help'.\n"
+
+        let (c12, o12) = cli_run_test_run(["ledger", "rotate", "--bogus"], temp.path())
+        assert c12 == 2
+        assert o12 == "error: unknown flag or argument '--bogus'\nNext action: run 'ownscout ledger rotate --help'.\n"
+
+        let (c13, o13) = cli_run_test_run(["ledger", "rotate"], temp.path())
+        assert c13 == 2
+        assert o13 == "error: missing required --ledger value\nNext action: run 'ownscout ledger rotate --help'.\n"
+
+        let (c14, o14) = cli_run_test_run(["ledger", "verify", "--bogus", "--json"], temp.path())
+        assert c14 == 2
+        assert o14 == "{\"command\":\"usage\",\"ok\":false,\"summary\":\"unknown flag or argument '--bogus'\",\"details\":[\"usage: ownscout ledger verify --help\"],\"next_action\":\"Run 'ownscout ledger verify --help'.\"}\n"
+
+        let (c15, o15) = cli_run_test_run(["ledger", "rotate", "--json"], temp.path())
+        assert c15 == 2
+        assert o15 == "{\"command\":\"usage\",\"ok\":false,\"summary\":\"missing required --ledger value\",\"details\":[\"usage: ownscout ledger rotate --help\"],\"next_action\":\"Run 'ownscout ledger rotate --help'.\"}\n"
+
+        let (c16, o16) = cli_run_test_run(["ledger", "verify", "--ledger", empty_ledger], temp.path())
+        assert c16 == 0
+        assert o16 == "OK: ledger is intact\n  - 0 record(s), tip none\nNext action: The ledger chain is intact.\n"
+    }
+}
+
+test "cli run contract validation paths" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("cli-run-contract")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let valid = gofs.join(root, "valid.json")
+        let invalid = gofs.join(root, "invalid.json")
+        let malformed = gofs.join(root, "malformed.json")
+        std.sys.write_text(valid, CLI_RUN_TEST_VALID)?
+        std.sys.write_text(invalid, CLI_RUN_TEST_INVALID)?
+        std.sys.write_text(malformed, CLI_RUN_TEST_MALFORMED)?
+
+        let decoded = nodepacket.decode_valid(CLI_RUN_TEST_VALID)
+        assert decoded.violations.len() == 0
+        let evaluation = contract.evaluate_packet(decoded.packet)
+        assert evaluation.valid && evaluation.action == "autonomous_proceed"
+
+        let (code, output) = cli_run_test_run(["contract", "validate", "--packet", valid], root)
+        assert code == 0 && output.contains("packet is valid")
+        let (invalid_code, invalid_output) = cli_run_test_run(["contract", "validate", "--packet", invalid], root)
+        assert invalid_code == 1 && invalid_output.contains("packet is invalid")
+        let (malformed_code, malformed_output) = cli_run_test_run(["contract", "validate", "--packet", malformed], root)
+        assert malformed_code == 2 && malformed_output.contains("strict packet decoding failed")
+    }
+}
+
+test "cli run evidence verification paths" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("cli-run-evidence")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let repo = gofs.join(root, "repo")
+        std.sys.Fs.create_dir(repo)?
+        std.sys.write_text(gofs.join(repo, "notes.txt"), "alpha\nbeta\ngamma\n")?
+        let packet = gofs.join(root, "valid.json")
+        std.sys.write_text(packet, CLI_RUN_TEST_VALID)?
+
+        let (code, output) = cli_run_test_run(["evidence", "verify", "--repo", repo, "--packet", packet], root)
+        assert code == 0 && output.contains("evidence verified")
+    }
+}
+
+test "cli run unknown JSON field is rejected without leaking packet contents" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("cli-run-unknown")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let packet = gofs.join(root, "packet.json")
+        let variant = CLI_RUN_TEST_VALID.replace(
+            "{\"packet_id\":",
+            "{\"unexpected_secret\":\"DO_NOT_PRINT\",\"packet_id\":",
+        )
+        std.sys.write_text(packet, variant)?
+        let (code, output) = cli_run_test_run(["contract", "validate", "--packet", packet], root)
+        assert code == 2
+        assert output.contains("strict packet decoding failed")
+        assert !output.contains("DO_NOT_PRINT")
+        assert !output.contains("packet-1")
+    }
+}
+
+test "cli run evidence verification failure exits one" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("cli-run-evidence-fail")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let repo = gofs.join(root, "repo")
+        std.sys.Fs.create_dir(repo)?
+        std.sys.write_text(gofs.join(repo, "notes.txt"), "alpha\nbeta\ngamma\n")?
+        let packet = gofs.join(root, "packet.json")
+        std.sys.write_text(packet, cli_run_test_packet_with_hash(CLI_RUN_TEST_VALID, CLI_RUN_TEST_ZEROS))?
+        let (code, output) = cli_run_test_run(["evidence", "verify", "--repo", repo, "--packet", packet], root)
+        assert code == 1
+        assert output.contains("evidence verification failed")
+    }
+}
+
+test "cli run JSON output carries the result fields" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("cli-run-json")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let packet = gofs.join(root, "valid.json")
+        std.sys.write_text(packet, CLI_RUN_TEST_VALID)?
+        let (code, output) = cli_run_test_run(["contract", "validate", "--packet", packet, "--json"], root)
+        assert code == 0
+        assert cli_run_test_json_stable(output, "contract validate", true)
+        assert output.contains("outcome: complete")
+        assert output.contains("default action: autonomous_proceed")
+    }
+}
+
+priv fn cli_run_test_strict_packet_case(
+    root: str,
+    repo: str,
+    name: str,
+    input: str,
+) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let path = gofs.join(root, "${name}.json")
+    std.sys.write_text(path, input)?
+    cli_run_test_boundary(
+        ["contract", "validate", "--packet", path.clone()],
+        root,
+        2,
+        ["strict packet decoding failed"],
+    )
+    cli_run_test_boundary(
+        ["evidence", "verify", "--repo", repo.clone(), "--packet", path.clone()],
+        root,
+        2,
+        ["strict packet decoding failed"],
+    )
+}
+
+test "cli run strict packet boundary modes" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("cli-run-strict")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let repo = gofs.join(root, "repo")
+        std.sys.Fs.create_dir(repo)?
+        std.sys.write_text(gofs.join(repo, "notes.txt"), "alpha\nbeta\ngamma\n")?
+
+        cli_run_test_strict_packet_case(root, repo, "malformed", "{\"packet_id\":")?
+        cli_run_test_strict_packet_case(root, repo, "null", "null")?
+        cli_run_test_strict_packet_case(root, repo, "array", "[]")?
+        cli_run_test_strict_packet_case(root, repo, "scalar", "\"DO_NOT_PRINT\"")?
+        cli_run_test_strict_packet_case(root, repo, "trailing", "${CLI_RUN_TEST_VALID}{}")?
+        cli_run_test_strict_packet_case(
+            root,
+            repo,
+            "unknown_root",
+            CLI_RUN_TEST_VALID.replace(
+                "\"packet_id\":",
+                "\"unexpected\":\"DO_NOT_PRINT\",\"packet_id\":",
+            ),
+        )?
+        cli_run_test_strict_packet_case(
+            root,
+            repo,
+            "unknown_nested",
+            CLI_RUN_TEST_VALID.replace(
+                "\"kind\":",
+                "\"unexpected\":\"DO_NOT_PRINT\",\"kind\":",
+            ),
+        )?
+    }
+}
+
+priv fn cli_run_test_evidence_boundary_case(
+    path: str,
+    contents: str,
+    link_name: str,
+    link_target: str,
+    want_code: u8,
+    want: str,
+) needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let temp = std.test.TempDir.with_prefix("cli-run-evidence-boundary")?
+    defer std.test.TempDir.close_quiet(move temp)
+    let root = temp.path()
+    let repo = gofs.join(root, "repo")
+    let working = gofs.join(root, "work")
+    std.sys.Fs.create_dir(repo)?
+    std.sys.Fs.create_dir(working)?
+    std.sys.write_text(gofs.join(repo, "notes.txt"), contents)?
+    if link_name != "" {
+        std.os.symlink(link_target, gofs.join(repo, link_name))?
+    }
+    let packet = gofs.join(working, "packet.json")
+    std.sys.write_text(packet, cli_run_test_packet_with_path(CLI_RUN_TEST_VALID, path))?
+    let args: Vec<str> = ["evidence", "verify", "--repo", repo, "--packet", packet]
+    let wants: Vec<str> = [want.clone()]
+    if want_code == 1 {
+        wants.push("evidence \"evidence-1\"")
+        wants.push(path.clone())
+    }
+    cli_run_test_boundary(args, working, want_code, wants)
+}
+
+test "cli run evidence boundary modes" {
+    provide { std.sys.Host, std.os.Libc } {
+        cli_run_test_evidence_boundary_case(
+            "notes.txt",
+            "alpha\nbeta\n",
+            "",
+            "",
+            0,
+            "verified 1 evidence span(s)",
+        )?
+        cli_run_test_evidence_boundary_case(
+            "notes.txt",
+            "alpha\nchanged\n",
+            "",
+            "",
+            1,
+            "content hash mismatch",
+        )?
+        cli_run_test_evidence_boundary_case(
+            "missing.txt",
+            "",
+            "",
+            "",
+            1,
+            "cannot access evidence path",
+        )?
+        cli_run_test_evidence_boundary_case(
+            "/outside.txt",
+            "",
+            "",
+            "",
+            1,
+            "repository-relative",
+        )?
+        cli_run_test_evidence_boundary_case(
+            "../outside.txt",
+            "",
+            "",
+            "",
+            1,
+            "parent component",
+        )?
+        cli_run_test_evidence_boundary_case(
+            "linked.txt",
+            "alpha\nbeta\n",
+            "linked.txt",
+            "notes.txt",
+            1,
+            "symlink",
+        )?
+        cli_run_test_evidence_boundary_case(
+            "linked/notes.txt",
+            "alpha\nbeta\n",
+            "linked",
+            ".",
+            1,
+            "symlink",
+        )?
+    }
+}
+
+test "cli run degradation boundary modes" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("cli-run-degradation")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let repo = gofs.join(root, "repo")
+        let working = gofs.join(root, "work")
+        std.sys.Fs.create_dir(repo)?
+        std.sys.Fs.create_dir(working)?
+        std.sys.write_text(gofs.join(repo, "notes.txt"), "alpha\nbeta\n")?
+
+        let complete = gofs.join(working, "complete.json")
+        std.sys.write_text(complete, cli_run_test_packet_outcome("complete", true))? 
+        cli_run_test_boundary(
+            ["contract", "validate", "--packet", complete.clone()],
+            working,
+            1,
+            ["complete packet cannot contain degradations"],
+        )
+        cli_run_test_boundary(
+            ["evidence", "verify", "--repo", repo.clone(), "--packet", complete.clone()],
+            working,
+            1,
+            ["complete packet cannot contain degradations"],
+        )
+
+        let partial = gofs.join(working, "partial.json")
+        std.sys.write_text(partial, cli_run_test_packet_outcome("partial_degraded", true))?
+        cli_run_test_boundary(
+            ["contract", "validate", "--packet", partial.clone()],
+            working,
+            0,
+            ["default action: autonomous_proceed"],
+        )
+        cli_run_test_boundary(
+            ["evidence", "verify", "--repo", repo.clone(), "--packet", partial.clone()],
+            working,
+            0,
+            ["verified 1 evidence span(s)"],
+        )
+    }
+}
+
+test "cli run evidence issues identify nonverified spans" {
+    let results: Vec<evidence.Verification> = []
+    results.push(evidence.Verification {
+        evidence_id: "good",
+        path: "good.txt",
+        status: evidence.Status.Verified,
+    })
+    results.push(evidence.Verification {
+        evidence_id: "bad",
+        path: "bad.txt",
+        status: evidence.Status.Failed,
+        message: "content hash mismatch",
+    })
+    results.push(evidence.Verification {
+        evidence_id: "skip",
+        path: "skip.txt",
+        status: evidence.Status.Skipped,
+    })
+    let report = evidence.Report {
+        ok: false,
+        failed_count: 1,
+        skipped_count: 1,
+        results: results,
+    }
+    let got = cli_packet_evidence_issues(report)
+    assert got.len() == 2
+    assert got[0] == "evidence \"bad\" (\"bad.txt\"): content hash mismatch"
+    assert got[1] == "evidence \"skip\" (\"skip.txt\"): status: skipped"
+}
+
+test "cli run node bind uses the strict packet boundary" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("cli-run-bind")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let packet = gofs.join(root, "valid.json")
+        std.sys.write_text(packet, CLI_RUN_TEST_VALID)?
+        let decoded = nodepacket.decode_valid(CLI_RUN_TEST_VALID)
+        assert decoded.violations.len() == 0
+        let want_binding = node.canonical_packet_binding(decoded.packet)
+        let (code, output) = cli_run_test_run(["node", "bind", "--packet", packet, "--json"], root)
+        assert code == 0
+        let want = "{\"command\":\"node bind\",\"ok\":true,\"summary\":\"packet binding computed\",\"details\":[\"${want_binding}\"],\"next_action\":\"Use this as packet_binding_sha256 in a node-envelope-v1 document.\"}\n"
+        assert output == want
+    }
+}
+
+test "cli run node bind reports load decode and contract failures" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("cli-run-bind-fail")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let missing = gofs.join(root, "missing.json")
+        let (code, output) = cli_run_test_run(["node", "bind", "--packet", missing, "--json"], root)
+        assert code == 2 && output.contains("packet could not be loaded")
+
+        let malformed = gofs.join(root, "malformed.json")
+        std.sys.write_text(malformed, "{\"packet_id\":")?
+        let (malformed_code, malformed_output) = cli_run_test_run(
+            ["node", "bind", "--packet", malformed, "--json"],
+            root,
+        )
+        assert malformed_code == 2
+        assert malformed_output.contains("\"command\":\"node bind\"")
+        assert malformed_output.contains("packet could not be decoded")
+
+        let invalid = gofs.join(root, "invalid.json")
+        let variant = CLI_RUN_TEST_VALID.replace("\"outcome\":\"complete\"", "\"outcome\":\"impossible\"")
+        std.sys.write_text(invalid, variant)?
+        let (invalid_code, invalid_output) = cli_run_test_run(
+            ["node", "bind", "--packet", invalid, "--json"],
+            root,
+        )
+        assert invalid_code == 1
+        assert cli_run_test_json_stable(invalid_output, "node bind", false)
+        assert invalid_output.contains("outcome")
+    }
+}
+
+test "cli run ledger verify reports chain results" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("cli-run-ledger-verify")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let repo = gofs.join(root, "repo")
+        std.sys.Fs.create_dir(repo)?
+        let ledger_path = gofs.join(root, "ledger.jsonl")
+        let record = cli_run_test_seed_ledger(root, ledger_path, repo)?
+
+        let (code, output) = cli_run_test_run(
+            ["ledger", "verify", "--ledger", ledger_path.clone(), "--json"],
+            root,
+        )
+        assert code == 0
+        let want_detail = "1 record(s), tip ${record.record_hash}"
+        let want = "{\"command\":\"ledger verify\",\"ok\":true,\"summary\":\"ledger is intact\",\"details\":[\"${want_detail}\"],\"next_action\":\"The ledger chain is intact.\"}\n"
+        assert output == want
+
+        let invalid = gofs.join(root, "invalid.jsonl")
+        std.sys.write_text(invalid, "not a ledger\n")?
+        let (invalid_code, invalid_output) = cli_run_test_run(
+            ["ledger", "verify", "--ledger", invalid, "--json"],
+            root,
+        )
+        assert invalid_code == 1
+        assert invalid_output.contains("validate ledger")
+        assert invalid_output.contains("malformed")
+
+        let missing = gofs.join(root, "missing.jsonl")
+        let (missing_code, missing_output) = cli_run_test_run(
+            ["ledger", "verify", "--ledger", missing.clone(), "--json"],
+            root,
+        )
+        assert missing_code == 2
+        assert missing_output.contains("ledger could not be read")
+        assert !cli_run_test_exists(missing)
+    }
+}
+
+priv fn cli_run_test_envelope(packet: str, envelope_id: str, nodes_json: str) -> str {
+    let decoded = nodepacket.decode_valid(packet)
+    let binding = node.canonical_packet_binding(decoded.packet)
+    "{\"schema_version\":\"node-envelope-v1\",\"envelope_id\":\"${envelope_id}\",\"packet_id\":\"${decoded.packet.packet_id}\",\"packet_binding_sha256\":\"${binding}\",\"nodes\":${nodes_json}}"
+}
+
+test "cli run node verify relocate adds evidence issues only when requested" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("cli-run-relocate")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let repo = gofs.join(root, "repo")
+        let working = gofs.join(root, "work")
+        std.sys.Fs.create_dir(repo)?
+        std.sys.Fs.create_dir(working)?
+        std.sys.write_text(gofs.join(repo, "notes.txt"), "prefix\nalpha\nbeta\ngamma\n")?
+
+        let packet = gofs.join(working, "packet.json")
+        std.sys.write_text(packet, CLI_RUN_TEST_VALID)?
+        let envelope = gofs.join(working, "envelope.json")
+        let nodes = "[{\"node_id\":\"build\",\"depends_on\":[],\"verifier\":\"evidence.current\",\"evidence_ids\":[\"evidence-1\"]}]"
+        std.sys.write_text(envelope, cli_run_test_envelope(CLI_RUN_TEST_VALID, "envelope-relocate", nodes))?
+
+        let plain_ledger = gofs.join(working, "plain.jsonl")
+        let (plain_code, plain_output) = cli_run_test_run(
+            [
+                "node",
+                "verify",
+                "--repo",
+                repo.clone(),
+                "--packet",
+                packet.clone(),
+                "--envelope",
+                envelope.clone(),
+                "--ledger",
+                plain_ledger,
+                "--json",
+            ],
+            working,
+        )
+        assert plain_code == 1
+        assert !plain_output.contains("relocates")
+
+        let relocated_ledger = gofs.join(working, "relocated.jsonl")
+        let (relocated_code, relocated_output) = cli_run_test_run(
+            [
+                "node",
+                "verify",
+                "--repo",
+                repo,
+                "--packet",
+                packet,
+                "--envelope",
+                envelope,
+                "--ledger",
+                relocated_ledger,
+                "--relocate",
+                "--json",
+            ],
+            working,
+        )
+        assert relocated_code == 1
+        assert cli_run_test_json_stable(relocated_output, "node verify", false)
+        assert relocated_output.contains("evidence \\\"evidence-1\\\" (\\\"notes.txt\\\")")
+        assert relocated_output.contains("content relocates to lines 2-3 (shift +1; nearest matching window)")
+    }
+}

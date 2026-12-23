@@ -1,0 +1,86 @@
+// The ledger verify and rotate commands.
+namespace cli
+
+/// Audits one ledger chain without modifying the file.
+priv fn cli_ledger_verify(flags: Flags, cwd: str) -> Outcome needs { std.os.Libc } {
+    try {
+        let summary = ledger.verify(cwd, flags.value("--ledger"))?
+        let tip = if summary.tip == "" { "none" } else { summary.tip.clone() }
+        Outcome {
+            command: "ledger verify",
+            ok: true,
+            summary: "ledger is intact",
+            details: ["${summary.records} record(s), tip ${tip}"],
+            next_action: "The ledger chain is intact.",
+            code: 0,
+        }
+    } catch {
+        ledger.Fault.Invalid(text) => Outcome {
+            command: "ledger verify",
+            ok: false,
+            summary: "ledger verification failed",
+            details: [text],
+            next_action: "Repair the ledger, then run ledger verification again.",
+            code: 1,
+        },
+        ledger.Fault.Io(text) => Outcome {
+            command: "ledger verify",
+            ok: false,
+            summary: "ledger could not be read",
+            details: [text],
+            next_action: "Provide a readable ledger file with --ledger <file>.",
+            code: 2,
+        },
+        ledger.Fault.Full => Outcome {
+            command: "ledger verify",
+            ok: false,
+            summary: "ledger could not be read",
+            details: ["ledger exceeds ${ledger.MAX_LEDGER_SIZE} bytes"],
+            next_action: "Provide a readable ledger file with --ledger <file>.",
+            code: 2,
+        },
+    }
+}
+
+/// Audits one ledger chain and archives it under its tip hash.
+priv fn cli_ledger_rotate(flags: Flags, cwd: str) -> Outcome needs { std.os.Libc } {
+    try {
+        let rotation = ledger.rotate(cwd, flags.value("--ledger"))?
+        Outcome {
+            command: "ledger rotate",
+            ok: true,
+            summary: "ledger rotated",
+            details: [
+                "${rotation.summary.records} record(s), tip ${rotation.summary.tip}",
+                "archived to ${rotation.archive}",
+            ],
+            next_action: "The next node verify starts a fresh chain; audit the archive with ownscout ledger verify.",
+            code: 0,
+        }
+    } catch {
+        ledger.Fault.Invalid(text) => Outcome {
+            command: "ledger rotate",
+            ok: false,
+            summary: "ledger verification failed",
+            details: [text],
+            next_action: "Repair the ledger before rotating; a broken chain keeps its live name.",
+            code: 1,
+        },
+        ledger.Fault.Io(text) => Outcome {
+            command: "ledger rotate",
+            ok: false,
+            summary: "ledger could not be rotated",
+            details: [text],
+            next_action: "Provide a readable, non-empty ledger file with --ledger <file>.",
+            code: 2,
+        },
+        ledger.Fault.Full => Outcome {
+            command: "ledger rotate",
+            ok: false,
+            summary: "ledger could not be rotated",
+            details: ["ledger exceeds ${ledger.MAX_LEDGER_SIZE} bytes"],
+            next_action: "Provide a readable, non-empty ledger file with --ledger <file>.",
+            code: 2,
+        },
+    }
+}

@@ -1,0 +1,129 @@
+// Recorded CLI rendering cases and pinned usage failures.
+namespace cli
+
+test "render recorded contract invalid budget" {
+    let outcome = Outcome {
+        command: "contract validate",
+        ok: false,
+        summary: "packet is invalid (2 violation(s))",
+        details: [
+            "budget: budget.used_evidence: used evidence exceeds max_evidence",
+            "budget: budget.used_bytes: used bytes exceeds max_bytes"
+        ],
+        next_action: "Fix the listed packet fields, then run contract validation again.",
+        code: 1
+    }
+    assert render(outcome, false) == "ERROR: packet is invalid (2 violation(s))\n  - budget: budget.used_evidence: used evidence exceeds max_evidence\n  - budget: budget.used_bytes: used bytes exceeds max_bytes\nNext action: Fix the listed packet fields, then run contract validation again.\n"
+    assert render(outcome, true) == "{\"command\":\"contract validate\",\"ok\":false,\"summary\":\"packet is invalid (2 violation(s))\",\"details\":[\"budget: budget.used_evidence: used evidence exceeds max_evidence\",\"budget: budget.used_bytes: used bytes exceeds max_bytes\"],\"next_action\":\"Fix the listed packet fields, then run contract validation again.\"}\n"
+}
+
+test "render recorded contract valid" {
+    let outcome = Outcome {
+        command: "contract validate",
+        ok: true,
+        summary: "packet is valid",
+        details: ["outcome: complete", "default action: autonomous_proceed"],
+        next_action: "Run evidence verification before consuming this packet.",
+        code: 0
+    }
+    assert render(outcome, false) == "OK: packet is valid\n  - outcome: complete\n  - default action: autonomous_proceed\nNext action: Run evidence verification before consuming this packet.\n"
+    assert render(outcome, true) == "{\"command\":\"contract validate\",\"ok\":true,\"summary\":\"packet is valid\",\"details\":[\"outcome: complete\",\"default action: autonomous_proceed\"],\"next_action\":\"Run evidence verification before consuming this packet.\"}\n"
+}
+
+test "render recorded evidence escape" {
+    let outcome = Outcome {
+        command: "evidence verify",
+        ok: false,
+        summary: "evidence verification failed (1 issue(s))",
+        details: ["evidence \"evidence-1\" (\"../outside.txt\"): evidence path \"../outside.txt\" contains a parent component"],
+        next_action: "Refresh or correct the listed evidence, then verify again.",
+        code: 1
+    }
+    assert render(outcome, false) == "ERROR: evidence verification failed (1 issue(s))\n  - evidence \"evidence-1\" (\"../outside.txt\"): evidence path \"../outside.txt\" contains a parent component\nNext action: Refresh or correct the listed evidence, then verify again.\n"
+    assert render(outcome, true) == "{\"command\":\"evidence verify\",\"ok\":false,\"summary\":\"evidence verification failed (1 issue(s))\",\"details\":[\"evidence \\\"evidence-1\\\" (\\\"../outside.txt\\\"): evidence path \\\"../outside.txt\\\" contains a parent component\"],\"next_action\":\"Refresh or correct the listed evidence, then verify again.\"}\n"
+}
+
+test "render recorded decode failure with angle brackets" {
+    let outcome = Outcome {
+        command: "contract validate",
+        ok: false,
+        summary: "packet could not be decoded",
+        details: ["strict packet decoding failed"],
+        next_action: "Provide one valid packet-v1 JSON object with --packet <file>.",
+        code: 2
+    }
+    assert render(outcome, false) == "ERROR: packet could not be decoded\n  - strict packet decoding failed\nNext action: Provide one valid packet-v1 JSON object with --packet <file>.\n"
+    assert render(outcome, true) == "{\"command\":\"contract validate\",\"ok\":false,\"summary\":\"packet could not be decoded\",\"details\":[\"strict packet decoding failed\"],\"next_action\":\"Provide one valid packet-v1 JSON object with --packet \\u003cfile\\u003e.\"}\n"
+}
+
+test "render recorded ledger verify" {
+    let outcome = Outcome {
+        command: "ledger verify",
+        ok: true,
+        summary: "ledger is intact",
+        details: ["1 record(s), tip 15f1081bbfe69a07da19cc3ae59930638980bb944be90ac1e2db2726cad63ed6"],
+        next_action: "The ledger chain is intact.",
+        code: 0
+    }
+    assert render(outcome, false) == "OK: ledger is intact\n  - 1 record(s), tip 15f1081bbfe69a07da19cc3ae59930638980bb944be90ac1e2db2726cad63ed6\nNext action: The ledger chain is intact.\n"
+    assert render(outcome, true) == "{\"command\":\"ledger verify\",\"ok\":true,\"summary\":\"ledger is intact\",\"details\":[\"1 record(s), tip 15f1081bbfe69a07da19cc3ae59930638980bb944be90ac1e2db2726cad63ed6\"],\"next_action\":\"The ledger chain is intact.\"}\n"
+}
+
+test "render pinned empty ledger outcome" {
+    let outcome = Outcome {
+        command: "ledger verify",
+        ok: true,
+        summary: "ledger is intact",
+        details: ["0 record(s), tip none"],
+        next_action: "The ledger chain is intact.",
+        code: 0
+    }
+    assert render(outcome, false) == "OK: ledger is intact\n  - 0 record(s), tip none\nNext action: The ledger chain is intact.\n"
+}
+
+test "render recorded usage result" {
+    let message = "unknown flag or argument '--relocate'"
+    let next = "ownscout contract validate --help"
+    assert usage_result(message, next, false) == "error: unknown flag or argument '--relocate'\nNext action: run 'ownscout contract validate --help'.\n"
+    assert usage_result(message, next, true) == "{\"command\":\"usage\",\"ok\":false,\"summary\":\"unknown flag or argument '--relocate'\",\"details\":[\"usage: ownscout contract validate --help\"],\"next_action\":\"Run 'ownscout contract validate --help'.\"}\n"
+    assert usage_text("missing required --ledger value", "ownscout node verify --help") == "error: missing required --ledger value\nNext action: run 'ownscout node verify --help'.\n"
+}
+
+test "usage text pins invalid usage cases" {
+    assert usage_text("unknown command 'nope'", "ownscout --help") == "error: unknown command 'nope'\nNext action: run 'ownscout --help'.\n"
+    assert usage_text("missing required --packet <file>", "ownscout contract validate --help") == "error: missing required --packet <file>\nNext action: run 'ownscout contract validate --help'.\n"
+    assert usage_text("unknown flag or argument '--wat'", "ownscout contract validate --help") == "error: unknown flag or argument '--wat'\nNext action: run 'ownscout contract validate --help'.\n"
+    assert usage_text("both --repo <dir> and --packet <file> are required", "ownscout evidence verify --help") == "error: both --repo <dir> and --packet <file> are required\nNext action: run 'ownscout evidence verify --help'.\n"
+    assert usage_text("doctor does not accept arguments", "ownscout doctor --help") == "error: doctor does not accept arguments\nNext action: run 'ownscout doctor --help'.\n"
+    assert usage_text("version does not accept arguments", "ownscout version --help") == "error: version does not accept arguments\nNext action: run 'ownscout version --help'.\n"
+    assert usage_text("unknown flag or argument '--bogus'", "ownscout node bind --help") == "error: unknown flag or argument '--bogus'\nNext action: run 'ownscout node bind --help'.\n"
+    assert usage_text("unknown flag or argument '--bogus'", "ownscout evidence verify --help") == "error: unknown flag or argument '--bogus'\nNext action: run 'ownscout evidence verify --help'.\n"
+    assert usage_text("unknown flag or argument '--bogus'", "ownscout ledger verify --help") == "error: unknown flag or argument '--bogus'\nNext action: run 'ownscout ledger verify --help'.\n"
+    assert usage_text("missing required --ledger value", "ownscout ledger verify --help") == "error: missing required --ledger value\nNext action: run 'ownscout ledger verify --help'.\n"
+    assert usage_text("unknown flag or argument '--bogus'", "ownscout ledger rotate --help") == "error: unknown flag or argument '--bogus'\nNext action: run 'ownscout ledger rotate --help'.\n"
+    assert usage_text("missing required --ledger value", "ownscout ledger rotate --help") == "error: missing required --ledger value\nNext action: run 'ownscout ledger rotate --help'.\n"
+}
+
+test "usage result pins invalid usage json cases" {
+    assert usage_result("unknown flag or argument '--bogus'", "ownscout ledger verify --help", true) == "{\"command\":\"usage\",\"ok\":false,\"summary\":\"unknown flag or argument '--bogus'\",\"details\":[\"usage: ownscout ledger verify --help\"],\"next_action\":\"Run 'ownscout ledger verify --help'.\"}\n"
+    assert usage_result("missing required --ledger value", "ownscout ledger rotate --help", true) == "{\"command\":\"usage\",\"ok\":false,\"summary\":\"missing required --ledger value\",\"details\":[\"usage: ownscout ledger rotate --help\"],\"next_action\":\"Run 'ownscout ledger rotate --help'.\"}\n"
+    assert usage_result("missing required --repo value", "ownscout node verify --help", true) == "{\"command\":\"usage\",\"ok\":false,\"summary\":\"missing required --repo value\",\"details\":[\"usage: ownscout node verify --help\"],\"next_action\":\"Run 'ownscout node verify --help'.\"}\n"
+    assert usage_result("unknown command 'nope'", "ownscout --help", false) == usage_text("unknown command 'nope'", "ownscout --help")
+}
+
+test "command error builds exit two outcome" {
+    let outcome = command_error(
+        "node bind",
+        "packet could not be decoded",
+        "strict packet decoding failed",
+        "Provide one valid packet-v1 JSON object with --packet <file>."
+    )
+    assert outcome.command == "node bind"
+    assert !outcome.ok
+    assert outcome.summary == "packet could not be decoded"
+    assert outcome.details.len() == 1
+    assert outcome.details[0] == "strict packet decoding failed"
+    assert outcome.next_action == "Provide one valid packet-v1 JSON object with --packet <file>."
+    assert outcome.code == 2
+    assert render(outcome, true) == "{\"command\":\"node bind\",\"ok\":false,\"summary\":\"packet could not be decoded\",\"details\":[\"strict packet decoding failed\"],\"next_action\":\"Provide one valid packet-v1 JSON object with --packet \\u003cfile\\u003e.\"}\n"
+}

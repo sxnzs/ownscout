@@ -1,0 +1,171 @@
+// Tests for Go strconv quoting and printability in gotext.
+namespace gotext
+
+test "quote escapes like Go" {
+    assert quote("a\"b\\c") == "\"a\\\"b\\\\c\""
+    assert quote("a\u{07}b\u{08}c\u{0c}d\ne\rf\tg\u{0b}h") == "\"a\\ab\\bc\\fd\\ne\\rf\\tg\\vh\""
+    assert quote("a\u{01}b\u{1f}c\u{7f}d") == "\"a\\x01b\\x1fc\\x7fd\""
+    assert quote("héllo🎉\u{a0}\u{2028}") == "\"héllo🎉\\u00a0\\u2028\""
+    assert quote("astral\u{10fffe}end") == "\"astral\\U0010fffeend\""
+    assert quote("astral\u{10ffff}end") == "\"astral\\U0010ffffend\""
+    assert quote("\u{ad}") == "\"\\u00ad\""
+    assert quote("\u{e000}") == "\"\\ue000\""
+}
+
+test "quote matches Go quote_test" {
+    assert quote("") == "\"\""
+    assert quote("\u{07}\u{08}\u{0c}\r\n\t\u{0b}") == "\"\\a\\b\\f\\r\\n\\t\\v\""
+    assert quote("\\") == "\"\\\\\""
+    assert quote("\"") == "\"\\\"\""
+    assert quote("\u{263a}") == "\"☺\""
+    assert quote("\u{10ffff}") == "\"\\U0010ffff\""
+    assert quote("\u{04}") == "\"\\x04\""
+    assert quote("!\u{a0}!\u{2000}!\u{3000}!") == "\"!\\u00a0!\\u2000!\\u3000!\""
+    assert quote("\u{7f}") == "\"\\x7f\""
+    assert quote("x\u{01}y\u{1f}z\u{0d}w") == "\"x\\x01y\\x1fz\\rw\""
+    assert quote("¡ÿ") == "\"¡ÿ\""
+}
+
+test "quote_rune escapes like Go" {
+    assert quote_rune('a') == "'a'"
+    assert quote_rune(0x07) == "'\\a'"
+    assert quote_rune(0x08) == "'\\b'"
+    assert quote_rune(0x0c) == "'\\f'"
+    assert quote_rune(0x0a) == "'\\n'"
+    assert quote_rune(0x0d) == "'\\r'"
+    assert quote_rune(0x09) == "'\\t'"
+    assert quote_rune(0x0b) == "'\\v'"
+    assert quote_rune(0x04) == "'\\x04'"
+    assert quote_rune(0x7f) == "'\\x7f'"
+    assert quote_rune(0x27) == "'\\''"
+    assert quote_rune(0x5c) == "'\\\\'"
+    assert quote_rune(0x22) == "'\"'"
+    assert quote_rune(0xff) == "'ÿ'"
+    assert quote_rune(0x263a) == "'☺'"
+    assert quote_rune(0xa0) == "'\\u00a0'"
+    assert quote_rune(0x2000) == "'\\u2000'"
+    assert quote_rune(0x3000) == "'\\u3000'"
+    assert quote_rune(0xdead) == "'�'"
+    assert quote_rune(0xd800) == "'�'"
+    assert quote_rune(0xfffd) == "'�'"
+    assert quote_rune(0x10ffff) == "'\\U0010ffff'"
+    assert quote_rune(0x110000) == "'�'"
+}
+
+// Expected values come from `ownscout ledger verify` on one-line ledgers.
+test "quote_byte_at names one byte as Latin-1" {
+    assert quote_byte_at(b"a", 0) == "'a'"
+    assert quote_byte_at(b"'", 0) == "'\\''"
+    assert quote_byte_at(b"\\", 0) == "'\\\\'"
+    assert quote_byte_at(b"\x01", 0) == "'\\x01'"
+    assert quote_byte_at(b"\x7f", 0) == "'\\x7f'"
+    assert quote_byte_at(b"\x85", 0) == "'\\u0085'"
+    assert quote_byte_at(b"\xa0", 0) == "'\\u00a0'"
+    assert quote_byte_at(b"\xad", 0) == "'\\u00ad'"
+    assert quote_byte_at(b"\xff", 0) == "'ÿ'"
+    assert quote_byte_at(b"a\xc3\xa9", 1) == "'Ã'"
+    assert quote_byte_at(b"\xe2\x9c\x93", 0) == "'â'"
+}
+
+test "is_print covers every table edge and exception" {
+    assert !is_print(0x1f)
+    assert is_print(0x20)
+    assert is_print(0x7e)
+    assert !is_print(0x7f)
+    assert !is_print(0x80)
+    assert !is_print(0xad)
+    assert !is_print(0xa0)
+    assert is_print(0xa1)
+    assert is_print(0xae)
+    assert is_print(0xff)
+    assert is_print(0x100)
+
+    // QUOTE_PRINT16 starts at 0x20..0x7e and ends at 0xfffc..0xfffd.
+    assert is_print(0x20)
+    assert is_print(0x7e)
+    assert is_print(0xfffc)
+    assert is_print(0xfffd)
+    assert !is_print(0xfffe)
+
+    // QUOTE_NOT_PRINT16 starts at 0xad and ends at 0xffe7.
+    assert !is_print(0xad)
+    assert !is_print(0xffe7)
+    assert is_print(0x38a)
+    assert !is_print(0x38b)
+    assert is_print(0x38c)
+    assert is_print(0x2b95)
+    assert !is_print(0x2b96)
+    assert is_print(0x2b97)
+    assert is_print(0x1b7e)
+    assert !is_print(0x1b7f)
+    assert is_print(0x1b80)
+
+    // QUOTE_PRINT32 starts at 0x10000..0x1004d and ends at 0xe0100..0xe01ef.
+    assert is_print(0x10000)
+    assert is_print(0x1004d)
+    assert !is_print(0x1004e)
+    assert is_print(0xe0100)
+    assert is_print(0xe01ef)
+    assert !is_print(0xe01f0)
+
+    // QUOTE_NOT_PRINT32 starts at offset 0x0c and ends at offset 0xfb93.
+    assert is_print(0x1000b)
+    assert !is_print(0x1000c)
+    assert is_print(0x1000d)
+    assert is_print(0x1fb92)
+    assert !is_print(0x1fb93)
+    assert is_print(0x1fb94)
+
+    // Code points above U+20000 only check the print range, without exceptions.
+    assert is_print(0x20000)
+    assert is_print(0x2a6df)
+    assert !is_print(0x2a6e0)
+    assert is_print(0x2a700)
+    assert is_print(0x2b739)
+    assert is_print(0x2b740)
+    assert !is_print(0x2b81e)
+    assert !is_print(0x2cead)
+    assert is_print(0x2cee0)
+    assert is_print(0x2f800)
+    assert is_print(0x2fa1d)
+    assert !is_print(0x2fa1e)
+    assert is_print(0x30000)
+    assert is_print(0x3134a)
+    assert is_print(0x323af)
+    assert !is_print(0x323b0)
+    assert !is_print(0x33479)
+    assert !is_print(0x40000)
+    assert !is_print(0x10ffff)
+}
+
+test "is_print follows Go 1.26 tables" {
+    assert is_print(0x870)
+    assert is_print(0x88e)
+    assert !is_print(0x88f)
+    assert !is_print(0x897)
+    assert is_print(0x898)
+    assert is_print(0x98c)
+    assert !is_print(0x3000)
+    assert is_print(0x3001)
+    assert !is_print(0xa7d2)
+    assert !is_print(0xa7d4)
+    assert is_print(0x10efd)
+    assert is_print(0x1faf0)
+    assert is_print(0x1faf7)
+    assert !is_print(0x30000 + 0x10000)
+    assert is_print(0x2b739)
+    assert !is_print(0x33479)
+}
+
+test "is_print agrees with Go for every code point" {
+    let count: u64 = 0
+    let h: u64 = 14695981039346656037
+    for r in 0..0x110000u32 {
+        if is_print(r) {
+            count += 1
+            h = (h ^ r.to_u64()).wrapping_mul(1099511628211)
+        }
+    }
+    assert count == 148998
+    assert h == 17123653939545431263
+}

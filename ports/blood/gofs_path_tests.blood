@@ -1,0 +1,205 @@
+// Tests for gofs lexical path helpers against Go's path/filepath tables.
+namespace gofs
+
+test "clean matches the Go path table" {
+    let cases = [
+        ("abc", "abc"),
+        ("abc/def", "abc/def"),
+        ("a/b/c", "a/b/c"),
+        (".", "."),
+        ("..", ".."),
+        ("../..", "../.."),
+        ("../../abc", "../../abc"),
+        ("/abc", "/abc"),
+        ("/", "/"),
+        ("", "."),
+        ("abc/", "abc"),
+        ("abc/def/", "abc/def"),
+        ("a/b/c/", "a/b/c"),
+        ("./", "."),
+        ("../", ".."),
+        ("../../", "../.."),
+        ("/abc/", "/abc"),
+        ("abc//def//ghi", "abc/def/ghi"),
+        ("abc//", "abc"),
+        ("abc/./def", "abc/def"),
+        ("/./abc/def", "/abc/def"),
+        ("abc/.", "abc"),
+        ("abc/def/ghi/../jkl", "abc/def/jkl"),
+        ("abc/def/../ghi/../jkl", "abc/jkl"),
+        ("abc/def/..", "abc"),
+        ("abc/def/../..", "."),
+        ("/abc/def/../..", "/"),
+        ("abc/def/../../..", ".."),
+        ("/abc/def/../../..", "/"),
+        ("abc/def/../../../ghi/jkl/../../../mno", "../../mno"),
+        ("/../abc", "/abc"),
+        ("a/../b:/../../c", "../c"),
+        ("abc/./../def", "def"),
+        ("abc//./../def", "def"),
+        ("abc/../../././../def", "../../def"),
+        ("//abc", "/abc"),
+        ("///abc", "/abc"),
+        ("//abc//", "/abc"),
+    ]
+    for (input, want) in cases {
+        assert clean(input) == want
+        assert clean(want) == want
+    }
+}
+
+test "join matches the Go path table" {
+    let cases = [
+        ("a", "b", "a/b"),
+        ("a", "", "a"),
+        ("", "b", "b"),
+        ("/", "a", "/a"),
+        ("/", "a/b", "/a/b"),
+        ("/", "", "/"),
+        ("/a", "b", "/a/b"),
+        ("a", "/b", "a/b"),
+        ("/a", "/b", "/a/b"),
+        ("a/", "b", "a/b"),
+        ("a/", "", "a"),
+        ("", "", ""),
+        ("//", "a", "/a"),
+    ]
+    for (base_path, name, want) in cases {
+        assert join(base_path, name) == want
+    }
+    assert join("/", "") == "/"
+    assert join("a", "") == "a"
+    assert join(join("/", "a"), "b") == "/a/b"
+}
+
+test "dir matches the Go path table" {
+    let cases = [
+        ("", "."),
+        (".", "."),
+        ("/.", "/"),
+        ("/", "/"),
+        ("/foo", "/"),
+        ("x/", "x"),
+        ("abc", "."),
+        ("abc/def", "abc"),
+        ("a/b/.x", "a/b"),
+        ("a/b/c.", "a/b"),
+        ("a/b/c.x", "a/b"),
+        ("////", "/"),
+    ]
+    for (input, want) in cases {
+        assert dir(input) == want
+    }
+}
+
+test "base matches the Go path table" {
+    let cases = [
+        ("", "."),
+        (".", "."),
+        ("/.", "."),
+        ("/", "/"),
+        ("////", "/"),
+        ("x/", "x"),
+        ("abc", "abc"),
+        ("abc/def", "def"),
+        ("a/b/.x", ".x"),
+        ("a/b/c.", "c."),
+        ("a/b/c.x", "c.x"),
+    ]
+    for (input, want) in cases {
+        assert base(input) == want
+    }
+}
+
+test "is_abs matches the Go path table" {
+    let cases = [
+        ("", false),
+        ("/", true),
+        ("/usr/bin/gcc", true),
+        ("..", false),
+        ("/a/../bb", true),
+        (".", false),
+        ("./", false),
+        ("lala", false),
+    ]
+    for (input, want) in cases {
+        assert is_abs(input) == want
+    }
+}
+
+test "abs joins against cwd and cleans" {
+    let cases = [
+        (".", "/r/a"),
+        ("b", "/r/a/b"),
+        ("b/", "/r/a/b"),
+        ("../a", "/r/a"),
+        ("../a/b", "/r/a/b"),
+        ("../a/b/./c/../../.././a", "/r/a"),
+        ("../a/b/./c/../../.././a/", "/r/a"),
+        ("/r", "/r"),
+        ("/r/.", "/r"),
+        ("/r/a/../a/b", "/r/a/b"),
+        ("/r/a/b/c/../../.././a", "/r/a"),
+        ("/r/a/b/c/../../.././a/", "/r/a"),
+    ]
+    for (input, want) in cases {
+        assert abs("/r/a", input) == want
+    }
+    assert abs("/r/a", "") == "/r/a"
+    assert abs("/other", "/abs/../x/") == "/x"
+    assert abs("/r/a/../b/", "c") == "/r/b/c"
+}
+
+test "rel matches the Go path table" {
+    let success = [
+        ("a/b", "a/b", "."),
+        ("a/b/.", "a/b", "."),
+        ("a/b", "a/b/.", "."),
+        ("./a/b", "a/b", "."),
+        ("a/b", "./a/b", "."),
+        ("ab/cd", "ab/cde", "../cde"),
+        ("ab/cd", "ab/c", "../c"),
+        ("a/b", "a/b/c/d", "c/d"),
+        ("a/b", "a/b/../c", "../c"),
+        ("a/b/../c", "a/b", "../b"),
+        ("a/b/c", "a/c/d", "../../c/d"),
+        ("a/b", "c/d", "../../c/d"),
+        ("a/b/c/d", "a/b", "../.."),
+        ("a/b/c/d", "a/b/", "../.."),
+        ("a/b/c/d/", "a/b", "../.."),
+        ("a/b/c/d/", "a/b/", "../.."),
+        ("../../a/b", "../../a/b/c/d", "c/d"),
+        ("/a/b", "/a/b", "."),
+        ("/a/b/.", "/a/b", "."),
+        ("/a/b", "/a/b/.", "."),
+        ("/ab/cd", "/ab/cde", "../cde"),
+        ("/ab/cd", "/ab/c", "../c"),
+        ("/a/b", "/a/b/c/d", "c/d"),
+        ("/a/b", "/a/b/../c", "../c"),
+        ("/a/b/../c", "/a/b", "../b"),
+        ("/a/b/c", "/a/c/d", "../../c/d"),
+        ("/a/b", "/c/d", "../../c/d"),
+        ("/a/b/c/d", "/a/b", "../.."),
+        ("/a/b/c/d", "/a/b/", "../.."),
+        ("/a/b/c/d/", "/a/b", "../.."),
+        ("/a/b/c/d/", "/a/b/", "../.."),
+        ("/../../a/b", "/../../a/b/c/d", "c/d"),
+        (".", "a/b", "a/b"),
+        (".", "..", ".."),
+    ]
+    for (root, target, want) in success {
+        let got = try { rel(root, target)? } catch { fault.Failed { .. } => "<err>" }
+        assert got == want
+    }
+    let failures = [
+        ("..", ".", "Rel: can't make . relative to .."),
+        ("..", "a", "Rel: can't make a relative to .."),
+        ("../..", "..", "Rel: can't make .. relative to ../.."),
+        ("a", "/a", "Rel: can't make /a relative to a"),
+        ("/a", "a", "Rel: can't make a relative to /a"),
+    ]
+    for (root, target, want) in failures {
+        let got = try { rel(root, target)? } catch { fault.Failed { text } => text }
+        assert got == want
+    }
+}

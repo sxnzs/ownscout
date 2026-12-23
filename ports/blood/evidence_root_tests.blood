@@ -1,0 +1,49 @@
+// Tests for evidence repository root resolution.
+namespace evidence
+
+priv fn evidence_root_test_error(cwd: str, repo_root: str) -> str needs { std.os.Libc } {
+    try {
+        let _ = resolve_root(cwd, repo_root)?
+        "no error"
+    } catch {
+        fault.Failed { text } => text.clone(),
+    }
+}
+
+test "evidence root resolves relative paths and symlinked roots" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("evidence-root")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let cwd = temp.path()
+        let repo = temp.join("repo")?
+        std.sys.Fs.create_dir(repo)?
+        let link_repo = temp.join("linkrepo")?
+        std.os.symlink("repo", link_repo)?
+
+        assert resolve_root(cwd, "repo")? == repo
+        assert resolve_root(cwd, repo)? == repo
+        assert resolve_root(cwd, "repo/../repo")? == repo
+        assert resolve_root(cwd, ".")? == gofs.clean(cwd)
+        assert resolve_root(cwd, "linkrepo")? == repo
+    }
+}
+
+test "evidence root reports empty missing and non-directory roots" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("evidence-badroot")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let cwd = temp.path()
+        assert evidence_root_test_error(cwd, "") == "repository root is empty"
+        assert evidence_root_test_error(cwd, "missing") ==
+            "resolve repository root \"missing\": lstat ${cwd}/missing: no such file or directory"
+
+        let file = temp.join("file")?
+        std.sys.write_text(file, "x")?
+        assert evidence_root_test_error(cwd, "file") == "repository \"file\" is not a directory"
+
+        let loop_link = temp.join("loop")?
+        std.os.symlink("loop", loop_link)?
+        assert evidence_root_test_error(cwd, "loop") ==
+            "resolve repository root \"loop\": EvalSymlinks: too many links"
+    }
+}

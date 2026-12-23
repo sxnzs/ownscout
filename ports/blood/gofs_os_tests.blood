@@ -1,0 +1,342 @@
+// Tests for Go's errno texts, path errors and file operations.
+namespace gofs
+
+test "errno text matches Go on every portable constant" {
+    assert errno_text(std.os.EPERM) == "operation not permitted"
+    assert errno_text(std.os.ENOENT) == "no such file or directory"
+    assert errno_text(std.os.ESRCH) == "no such process"
+    assert errno_text(std.os.EINTR) == "interrupted system call"
+    assert errno_text(std.os.EIO) == "input/output error"
+    assert errno_text(std.os.EBADF) == "bad file descriptor"
+    assert errno_text(std.os.ECHILD) == "no child processes"
+    assert errno_text(std.os.EAGAIN) == "resource temporarily unavailable"
+    assert errno_text(std.os.ENOMEM) == "cannot allocate memory"
+    assert errno_text(std.os.EACCES) == "permission denied"
+    assert errno_text(std.os.EBUSY) == if std.os.macos() { "resource busy" } else { "device or resource busy" }
+    assert errno_text(std.os.EEXIST) == "file exists"
+    assert errno_text(std.os.EXDEV) == if std.os.macos() { "cross-device link" } else { "invalid cross-device link" }
+    assert errno_text(std.os.ENOTDIR) == "not a directory"
+    assert errno_text(std.os.EISDIR) == "is a directory"
+    assert errno_text(std.os.EINVAL) == "invalid argument"
+    assert errno_text(std.os.ENFILE) == "too many open files in system"
+    assert errno_text(std.os.EMFILE) == "too many open files"
+    assert errno_text(std.os.ENOSPC) == "no space left on device"
+    assert errno_text(std.os.ESPIPE) == "illegal seek"
+    assert errno_text(std.os.EPIPE) == "broken pipe"
+    assert errno_text(std.os.ENOTSUP) == "operation not supported"
+    assert errno_text(std.os.EADDRINUSE) == "address already in use"
+    assert errno_text(std.os.ECONNABORTED) == "software caused connection abort"
+    assert errno_text(std.os.ECONNRESET) == "connection reset by peer"
+    assert errno_text(std.os.ENOBUFS) == "no buffer space available"
+    assert errno_text(std.os.EPROTO) == "protocol error"
+    assert errno_text(std.os.ETIMEDOUT) == if std.os.macos() { "operation timed out" } else { "connection timed out" }
+    assert errno_text(std.os.ECONNREFUSED) == "connection refused"
+    assert errno_text(std.os.EINPROGRESS) == "operation now in progress"
+    assert errno_text(std.os.ELOOP) == "too many levels of symbolic links"
+    assert errno_text(std.os.ENAMETOOLONG) == "file name too long"
+    assert errno_text(std.os.ENOTEMPTY) == "directory not empty"
+    assert errno_text(std.os.ENOSYS) == "function not implemented"
+    assert errno_text(std.os.ENOTSOCK) == "socket operation on non-socket"
+    assert errno_text(std.os.EMSGSIZE) == "message too long"
+    assert errno_text(std.os.EPROTOTYPE) == "protocol wrong type for socket"
+    assert errno_text(std.os.ENOPROTOOPT) == "protocol not available"
+    assert errno_text(std.os.EPROTONOSUPPORT) == "protocol not supported"
+    assert errno_text(std.os.EAFNOSUPPORT) == if std.os.macos() {
+        "address family not supported by protocol family"
+    } else {
+        "address family not supported by protocol"
+    }
+    assert errno_text(std.os.EADDRNOTAVAIL) == if std.os.macos() {
+        "can't assign requested address"
+    } else {
+        "cannot assign requested address"
+    }
+    assert errno_text(std.os.ENETUNREACH) == "network is unreachable"
+    assert errno_text(std.os.EISCONN) == if std.os.macos() {
+        "socket is already connected"
+    } else {
+        "transport endpoint is already connected"
+    }
+    assert errno_text(std.os.ENOTCONN) == if std.os.macos() {
+        "socket is not connected"
+    } else {
+        "transport endpoint is not connected"
+    }
+    assert errno_text(std.os.EHOSTUNREACH) == "no route to host"
+    assert errno_text(std.os.EALREADY) == "operation already in progress"
+    assert errno_text(std.os.EFBIG) == "file too large"
+    assert errno_text(std.os.EROFS) == "read-only file system"
+    assert errno_text(std.os.ERANGE) == if std.os.macos() { "result too large" } else { "numerical result out of range" }
+    assert errno_text(std.os.ENOTTY) == "inappropriate ioctl for device"
+}
+
+test "errno text names unknown codes" {
+    assert errno_text(0) == "errno 0"
+    assert errno_text(999) == "errno 999"
+    assert errno_text(-1) == "errno -1"
+}
+
+test "path error text and missing" {
+    let missing = PathError { op: "lstat", path: "/x", code: std.os.ENOENT }
+    assert missing.text() == "lstat /x: no such file or directory"
+    assert missing.missing()
+    assert PathError { op: "open", path: "/etc/x", code: std.os.EACCES }.text() == "open /etc/x: permission denied"
+    let unknown = PathError { op: "weird", path: "/q", code: 999 }
+    assert unknown.text() == "weird /q: errno 999"
+    assert !unknown.missing()
+    assert !PathError { op: "stat", path: "/x", code: std.os.ENOTDIR }.missing()
+    assert !PathError { op: "stat", path: "/x", code: std.os.EACCES }.missing()
+}
+
+test "info mode bits classify regular file directory and symlink" {
+    let file = Info { dev: 1, ino: 2, mode: 0o100644, size: 3, nlink: 1 }
+    let dir = Info { dev: 1, ino: 3, mode: 0o040755, size: 4096, nlink: 2 }
+    let link = Info { dev: 1, ino: 4, mode: 0o120777, size: 9, nlink: 1 }
+    assert file.is_regular() && !file.is_dir() && !file.is_symlink()
+    assert dir.is_dir() && !dir.is_regular() && !dir.is_symlink()
+    assert link.is_symlink() && !link.is_regular() && !link.is_dir()
+}
+
+test "same file compares device and inode only" {
+    let a = Info { dev: 7, ino: 8, mode: 0o100644, size: 1, nlink: 1 }
+    let b = Info { dev: 7, ino: 8, mode: 0o040755, size: 99, nlink: 2 }
+    let other_dev = Info { dev: 9, ino: 8, mode: 0o100644, size: 1, nlink: 1 }
+    let other_ino = Info { dev: 7, ino: 9, mode: 0o100644, size: 1, nlink: 1 }
+    assert same_file(a, b)
+    assert !same_file(a, other_dev)
+    assert !same_file(a, other_ino)
+}
+
+priv fn osfiles_test_lstat_error(path: str) -> (i32, str) needs { std.os.Libc } {
+    try {
+        let _ = lstat(path)?
+        (-1, "no error")
+    } catch {
+        PathError { op, path: failed_path, code } => {
+            let e = PathError { op: op.clone(), path: failed_path.clone(), code }
+            (code, e.text())
+        },
+    }
+}
+
+priv fn osfiles_test_stat_error(path: str) -> (i32, str) needs { std.os.Libc } {
+    try {
+        let _ = stat(path)?
+        (-1, "no error")
+    } catch {
+        PathError { op, path: failed_path, code } => {
+            let e = PathError { op: op.clone(), path: failed_path.clone(), code }
+            (code, e.text())
+        },
+    }
+}
+
+priv fn osfiles_test_read_link_error(path: str) -> (i32, str) needs { std.os.Libc } {
+    try {
+        let _ = read_link(path)?
+        (-1, "no error")
+    } catch {
+        PathError { op, path: failed_path, code } => {
+            let e = PathError { op: op.clone(), path: failed_path.clone(), code }
+            (code, e.text())
+        },
+    }
+}
+
+priv fn osfiles_test_fstat_error(fd: std.os.Fd, path: str) -> (i32, str) needs { std.os.Libc } {
+    try {
+        let _ = fstat(fd, path)?
+        (-1, "no error")
+    } catch {
+        PathError { op, path: failed_path, code } => {
+            let e = PathError { op: op.clone(), path: failed_path.clone(), code }
+            (code, e.text())
+        },
+    }
+}
+
+priv fn osfiles_test_read_upto_error(fd: std.os.Fd, path: str, limit: u64) -> (i32, str) needs { std.os.Libc } {
+    try {
+        let _ = read_upto(fd, path, limit)?
+        (-1, "no error")
+    } catch {
+        PathError { op, path: failed_path, code } => {
+            let e = PathError { op: op.clone(), path: failed_path.clone(), code }
+            (code, e.text())
+        },
+    }
+}
+
+priv fn osfiles_test_bounded_error(path: str, kind: str, limit: u64) -> str needs { std.os.Libc } {
+    try {
+        let _ = read_bounded(path, kind, limit)?
+        "no error"
+    } catch {
+        fault.Failed { text } => text.clone(),
+    }
+}
+
+test "lstat and stat report missing paths and not-a-directory paths" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("gofs-stat")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let missing = temp.join("missing")?
+        let (lcode, ltext) = osfiles_test_lstat_error(missing)
+        assert lcode == std.os.ENOENT
+        assert ltext == "lstat ${missing}: no such file or directory"
+        let (scode, stext) = osfiles_test_stat_error(missing)
+        assert scode == std.os.ENOENT
+        assert stext == "stat ${missing}: no such file or directory"
+
+        let plain = temp.join("plain")?
+        std.sys.write_text(plain, "x")?
+        let bad = "${plain}/child"
+        let (lcode2, ltext2) = osfiles_test_lstat_error(bad)
+        assert lcode2 == std.os.ENOTDIR
+        assert ltext2 == "lstat ${bad}: not a directory"
+        let (scode2, stext2) = osfiles_test_stat_error(bad)
+        assert scode2 == std.os.ENOTDIR
+        assert stext2 == "stat ${bad}: not a directory"
+    }
+}
+
+test "lstat sees a symlink while stat follows it and read link returns target" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("gofs-link")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let notes = temp.join("notes.txt")?
+        let linked = temp.join("linked.txt")?
+        std.sys.write_text(notes, "alpha\n")?
+        std.os.symlink("notes.txt", linked)?
+
+        let link_info = lstat(linked)?
+        assert link_info.is_symlink()
+        assert link_info.size == 9
+        let target_info = stat(linked)?
+        assert target_info.is_regular()
+        assert same_file(target_info, lstat(notes)?)
+        assert read_link(linked)? == "notes.txt"
+
+        let absolute = temp.join("absolute-link")?
+        let absolute_target = "/some/other/target"
+        std.os.symlink(absolute_target, absolute)?
+        assert read_link(absolute)? == absolute_target
+
+        let (rcode, rtext) = osfiles_test_read_link_error(notes)
+        assert rcode == std.os.EINVAL
+        assert rtext == "readlink ${notes}: invalid argument"
+        let missing = temp.join("missing-link")?
+        let (mcode, mtext) = osfiles_test_read_link_error(missing)
+        assert mcode == std.os.ENOENT
+        assert mtext == "readlink ${missing}: no such file or directory"
+    }
+}
+
+test "hard links share identity and link count" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("gofs-hardlink")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let first = temp.join("first")?
+        let second = temp.join("second")?
+        std.sys.write_text(first, "same")?
+        std.os.link(first, second)?
+        let a = lstat(first)?
+        let b = lstat(second)?
+        assert same_file(a, b)
+        assert a.dev == b.dev && a.ino == b.ino
+        assert a.nlink == 2 && b.nlink == 2
+    }
+}
+
+test "fstat matches stat and reports bad descriptors" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("gofs-fstat")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let notes = temp.join("notes.txt")?
+        std.sys.write_text(notes, "alpha\nbeta\n")?
+        let fd = std.os.open(notes, std.os.O_RDONLY, 0u32)?
+        defer std.os.close_quiet(move fd)
+        let opened = fstat(fd, notes)?
+        let named = stat(notes)?
+        assert same_file(opened, named)
+        assert opened.is_regular()
+        assert opened.size == 11
+        assert opened.nlink == 1
+
+        let bad = std.os.from_raw(-1)
+        let (code, text) = osfiles_test_fstat_error(bad, "/ghost")
+        std.os.close_quiet(move bad)
+        assert code == std.os.EBADF
+        assert text == "stat /ghost: bad file descriptor"
+    }
+}
+
+test "read upto stops at limit and resumes at the descriptor offset" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("gofs-read")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = temp.join("payload")?
+        std.sys.write_text(path, "alpha\nbeta\n")?
+        let fd = std.os.open(path, std.os.O_RDONLY, 0u32)?
+        defer std.os.close_quiet(move fd)
+        let none = read_upto(fd, path, 0)?
+        assert none.len() == 0
+        let first = read_upto(fd, path, 4)?
+        assert std.text.from_utf8(first)? == "alph"
+        let rest = read_upto(fd, path, 100)?
+        assert std.text.from_utf8(rest)? == "a\nbeta\n"
+        let end = read_upto(fd, path, 100)?
+        assert end.len() == 0
+    }
+}
+
+test "read upto reports a directory descriptor as a read error" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("gofs-readdir")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let fd = std.os.open(dir, std.os.O_RDONLY, 0u32)?
+        defer std.os.close_quiet(move fd)
+        let (code, text) = osfiles_test_read_upto_error(fd, dir, 16)
+        assert code == std.os.EISDIR
+        assert text == "read ${dir}: is a directory"
+    }
+}
+
+test "read bounded matches the reference messages and limit" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("gofs-bounded")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let missing = temp.join("missing.json")?
+        assert osfiles_test_bounded_error(missing, "packet", 16) == "packet file \"${missing}\" does not exist"
+
+        let payload = temp.join("payload")?
+        std.sys.write_text(payload, "0123456789")?
+        assert osfiles_test_bounded_error(payload, "packet", 9) == "packet exceeds 9 byte input limit"
+        assert osfiles_test_bounded_error(payload, "envelope", 0) == "envelope exceeds 0 byte input limit"
+        let exact = read_bounded(payload, "packet", 10)?
+        assert exact.len() == 10
+        let roomy = read_bounded(payload, "packet", 100)?
+        assert std.text.from_utf8(roomy)? == "0123456789"
+
+        let dir = temp.path()
+        assert osfiles_test_bounded_error(dir, "packet", 16) == "read packet \"${dir}\": read ${dir}: is a directory"
+
+        let plain = temp.join("plain")?
+        std.sys.write_text(plain, "x")?
+        let bad = "${plain}/child"
+        assert osfiles_test_bounded_error(bad, "packet", 16) == "open packet \"${bad}\": open ${bad}: not a directory"
+    }
+}
+
+test "getwd prefers a matching absolute pwd and falls back to cwd" {
+    provide { std.os.Libc, std.sys.FsSys } {
+        let cwd = std.sys.cwd()?
+        assert getwd(cwd)? == cwd
+        assert getwd("${cwd}/")? == "${cwd}/"
+        let missing = "${cwd}/definitely-missing-gofs-pwd"
+        assert getwd(missing)? == cwd
+        assert getwd("relative/path")? == cwd
+        assert getwd("")? == cwd
+    }
+}

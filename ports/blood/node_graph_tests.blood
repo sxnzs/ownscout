@@ -1,0 +1,282 @@
+// Tests for envelope limits, identifier syntax, references and graph order.
+namespace node
+
+priv fn graph_test_id(i: u64) -> str {
+    if i < 10 {
+        "n00$i"
+    } else if i < 100 {
+        "n0$i"
+    } else {
+        "n$i"
+    }
+}
+
+priv fn graph_test_evidence_ids(count: u64) -> Vec<str> {
+    let ids = Vec.with_capacity<str>(count)
+    for i in 0..count {
+        ids.push("e${i + 1}")
+    }
+    ids
+}
+
+priv fn graph_test_node(id: str, deps: Vec<str>) -> Node {
+    Node {
+        node_id: id.clone()
+        depends_on: deps.clone()
+        verifier: "evidence.current"
+        evidence_ids: ["e1"]
+    }
+}
+
+priv fn graph_test_make_nodes(count: u64, refs: u64) -> Vec<Node> {
+    let nodes = Vec.with_capacity<Node>(count)
+    for i in 0..count {
+        nodes.push(Node {
+            node_id: graph_test_id(i)
+            verifier: "evidence.current"
+            evidence_ids: graph_test_evidence_ids(refs)
+        })
+    }
+    nodes
+}
+
+priv fn graph_test_with_dependencies(count: u64, evidence_refs: u64) -> Vec<Node> {
+    let nodes = graph_test_make_nodes(count + 1, 1)
+    for i in 0..count {
+        nodes[count].depends_on.push(nodes[i].node_id.clone())
+    }
+    nodes[count].evidence_ids = graph_test_evidence_ids(evidence_refs)
+    nodes
+}
+
+priv fn graph_test_combined_total(over: bool) -> Vec<Node> {
+    let nodes = graph_test_make_nodes(32, 128)
+    nodes[0].depends_on = [nodes[1].node_id.clone()]
+    if !over {
+        nodes[0].evidence_ids = graph_test_evidence_ids(127)
+    }
+    nodes
+}
+
+priv fn graph_test_limits_error(nodes: Vec<Node>) -> str {
+    let env = Envelope { nodes: nodes.clone() }
+    try {
+        validate_limits(env)?
+        ""
+    } catch {
+        fault.Failed { text } => text
+    }
+}
+
+priv fn graph_test_identifier_error(field: str, value: str) -> str {
+    try {
+        validate_identifier(field, value)?
+        ""
+    } catch {
+        fault.Failed { text } => text
+    }
+}
+
+priv fn graph_test_references_error(field: str, refs: Vec<str>) -> str {
+    try {
+        validate_references(field, refs)?
+        ""
+    } catch {
+        fault.Failed { text } => text
+    }
+}
+
+priv fn graph_test_permute(mut nodes: Vec<Node>, start: u64) {
+    if start == nodes.len() {
+        let order = topological_order(nodes) ?? []
+        assert order.len() == nodes.len()
+        let got: Vec<str> = []
+        for i in order {
+            got.push(nodes[i].node_id.clone())
+        }
+        assert got == ["a", "b", "c", "d", "z"]
+        return
+    }
+    for i in start..nodes.len() {
+        nodes.swap(start, i)
+        graph_test_permute(mut nodes, start + 1)
+        nodes.swap(start, i)
+    }
+}
+
+test "limit zero nodes passes validate_limits" {
+    let nodes: Vec<Node> = []
+    assert graph_test_limits_error(nodes) == ""
+}
+
+test "limit 256 nodes is accepted" {
+    assert graph_test_limits_error(graph_test_make_nodes(256, 1)) == ""
+}
+
+test "limit 257 nodes is rejected" {
+    assert graph_test_limits_error(graph_test_make_nodes(257, 1)) == "nodes exceeds 256 node limit"
+}
+
+test "limit 128 dependencies is accepted" {
+    assert graph_test_limits_error(graph_test_with_dependencies(128, 1)) == ""
+}
+
+test "limit 129 dependencies is rejected" {
+    let err = graph_test_limits_error(graph_test_with_dependencies(129, 1))
+    assert err == "nodes[129].depends_on exceeds 128 reference limit"
+}
+
+test "limit 128 evidence refs is accepted" {
+    assert graph_test_limits_error(graph_test_make_nodes(1, 128)) == ""
+}
+
+test "limit 129 evidence refs is rejected" {
+    let err = graph_test_limits_error(graph_test_make_nodes(1, 129))
+    assert err == "nodes[0].evidence_ids exceeds 128 reference limit"
+}
+
+test "limit 128 refs in each array is accepted" {
+    assert graph_test_limits_error(graph_test_with_dependencies(128, 128)) == ""
+}
+
+test "limit 4096 evidence refs is accepted" {
+    assert graph_test_limits_error(graph_test_make_nodes(32, 128)) == ""
+}
+
+test "limit 4096 combined refs is accepted" {
+    assert graph_test_limits_error(graph_test_combined_total(false)) == ""
+}
+
+test "limit 4097 combined refs is rejected" {
+    assert graph_test_limits_error(graph_test_combined_total(true)) == "envelope exceeds 4096 total reference limit"
+}
+
+test "limit empty evidence ids is rejected" {
+    let nodes: Vec<Node> = [Node { node_id: "a", depends_on: [], evidence_ids: [] }]
+    let err = graph_test_limits_error(nodes)
+    assert err == "nodes[0].evidence_ids must be a non-empty, non-null array"
+}
+
+test "identifier valid syntax is accepted" {
+    let valid: Vec<str> = ["a", "Z", "0", "Ab9._-:z", std.text.repeat("a", 128)]
+    let fields: Vec<str> = ["envelope_id", "packet_id", "node_id", "depends_on", "evidence_ids", "packet evidence_id"]
+    for field in fields {
+        for id in valid {
+            assert graph_test_identifier_error(field, id) == ""
+        }
+    }
+}
+
+test "identifier invalid syntax is rejected" {
+    let invalid: Vec<str> = [
+        "",
+        std.text.repeat("a", 129),
+        ".a",
+        "_a",
+        "-a",
+        ":a",
+        " a",
+        "a ",
+        "a b",
+        "a/b",
+        "a\\b",
+        "a@",
+        "a\n",
+        "a\t",
+        "a\x00",
+        "é",
+        "aé",
+        "🦉",
+    ]
+    let fields: Vec<str> = ["envelope_id", "packet_id", "node_id", "depends_on", "evidence_ids", "packet evidence_id"]
+    for field in fields {
+        for id in invalid {
+            let err = graph_test_identifier_error(field, id)
+            assert err.contains(field)
+        }
+    }
+    assert graph_test_identifier_error("envelope_id", ".a") == "envelope_id \".a\" is not a valid identifier"
+    assert graph_test_identifier_error("packet_id", "") == "packet_id must contain 1-128 ASCII identifier characters"
+    assert graph_test_identifier_error("node_id", std.text.repeat("a", 129)) == "node_id must contain 1-128 ASCII identifier characters"
+}
+
+test "case sensitive distinct ids are accepted and ordered" {
+    for id in ["e1", "E1"] {
+        assert graph_test_identifier_error("evidence_ids", id) == ""
+    }
+    let refs: Vec<str> = ["e1", "E1"]
+    assert graph_test_references_error("evidence_ids", refs) == ""
+    let nodes: Vec<Node> = [
+        graph_test_node("join", ["a", "A"]),
+        graph_test_node("a", []),
+        graph_test_node("A", []),
+    ]
+    let order = topological_order(nodes) ?? []
+    assert order == [2, 1, 0]
+    let names: Vec<str> = []
+    for i in order {
+        names.push(nodes[i].node_id.clone())
+    }
+    assert names == ["A", "a", "join"]
+}
+
+test "references reject duplicates case sensitively" {
+    let same: Vec<str> = ["e1", "e1"]
+    assert graph_test_references_error("evidence_ids", same) == "duplicate evidence_ids reference \"e1\""
+    let upper: Vec<str> = ["E1", "E1"]
+    assert graph_test_references_error("depends_on", upper) == "duplicate depends_on reference \"E1\""
+    let invalid: Vec<str> = ["e1", "a b"]
+    assert graph_test_references_error("depends_on", invalid).contains("depends_on")
+}
+
+test "topological order follows every declaration permutation" {
+    let nodes: Vec<Node> = [
+        graph_test_node("z", []),
+        graph_test_node("d", ["c", "b"]),
+        graph_test_node("b", ["a"]),
+        graph_test_node("c", ["a"]),
+        graph_test_node("a", []),
+    ]
+    graph_test_permute(mut nodes, 0)
+}
+
+test "topological order picks the smallest ready id" {
+    let nodes: Vec<Node> = [
+        graph_test_node("z", []),
+        graph_test_node("d", ["c", "b"]),
+        graph_test_node("b", ["a"]),
+        graph_test_node("c", ["a"]),
+        graph_test_node("a", []),
+    ]
+    let order = topological_order(nodes) ?? []
+    assert order == [4, 2, 3, 1, 0]
+}
+
+test "topological order rejects a two node cycle" {
+    let nodes: Vec<Node> = [
+        graph_test_node("a", ["b"]),
+        graph_test_node("b", ["a"]),
+    ]
+    let err = try {
+        topological_order(nodes)?
+        ""
+    } catch {
+        fault.Failed { text } => text
+    }
+    assert err == "node dependency graph contains a cycle"
+}
+
+test "topological order rejects a disconnected cycle" {
+    let nodes: Vec<Node> = [
+        graph_test_node("a", []),
+        graph_test_node("c", ["d"]),
+        graph_test_node("d", ["c"]),
+    ]
+    let err = try {
+        topological_order(nodes)?
+        ""
+    } catch {
+        fault.Failed { text } => text
+    }
+    assert err == "node dependency graph contains a cycle"
+}

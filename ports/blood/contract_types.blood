@@ -1,0 +1,74 @@
+// The packet-v1 document, in the field order the reference encodes it.
+namespace contract
+
+/// One packet. `evidence` and `degradations` are `.None` when the document leaves them out.
+pub struct Packet {
+    pub packet_id: str = ""
+    pub schema_version: str = ""
+    pub repo_root: str = ""
+    pub head_commit: str = ""
+    pub request_id: str = ""
+    pub issued_at: str = ""
+    pub outcome: str = ""
+    pub freshness: Freshness = Freshness {}
+    pub authorization: Authorization = Authorization {}
+    pub budget: Budget = Budget {}
+    pub evidence: Option<Vec<Evidence>> = Option.None
+    pub degradations: Option<Vec<str>> = Option.None
+    pub provenance: Provenance = Provenance {}
+    pub packet_hash: str = ""
+}
+
+/// The repository head the packet was collected against.
+pub struct Freshness {
+    pub head_commit: str = ""
+    pub head_anchor: str = ""
+    pub status: str = ""
+    pub current: bool = false
+    pub is_current: bool = false
+    pub checked_at: str = ""
+}
+
+/// The authority granted to the packet consumer.
+pub struct Authorization {
+    pub level: str = ""
+    pub reason: str = ""
+}
+
+/// The evidence and byte counters used while collecting.
+@derive(Copy)
+pub struct Budget {
+    pub max_evidence: i64 = 0
+    pub used_evidence: i64 = 0
+    pub max_bytes: i64 = 0
+    pub used_bytes: i64 = 0
+}
+
+/// One source span supplied to the consumer.
+pub struct Evidence {
+    pub evidence_id: str = ""
+    pub kind: str = ""
+    pub path: str = ""
+    pub commit: str = ""
+    pub line_start: i64 = 0
+    pub line_end: i64 = 0
+    pub source: str = ""
+    pub content_hash: str = ""
+    pub collected_at: str = ""
+    pub verifier_status: str = ""
+}
+
+/// The collector and its version.
+pub struct Provenance {
+    pub collector: str = ""
+    pub tool: str = ""
+    pub version: str = ""
+    pub tool_version: str = ""
+}
+
+/// One contract violation.
+pub struct Violation {
+    pub rule: str
+    pub field: str
+    pub message: str
+}

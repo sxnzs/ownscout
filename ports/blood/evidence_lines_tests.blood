@@ -1,0 +1,215 @@
+// Tests for line counting, line range hashing and content-hash normalization.
+namespace evidence
+
+priv fn lines_legacy_normalized(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < data.len() {
+        if data[i] == '\r' && i + 1 < data.len() && data[i + 1] == '\n' {
+            out.push('\n')
+            i += 2
+        } else {
+            out.push(data[i])
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn lines_legacy_spans(normalized: [u8]) -> Vec<(u64, u64)> {
+    let spans: Vec<(u64, u64)> = []
+    if normalized.len() == 0 {
+        return spans
+    }
+    let start: u64 = 0
+    for i in 0..normalized.len() {
+        if normalized[i] == '\n' {
+            spans.push((start, i))
+            start = i + 1
+        }
+    }
+    if start < normalized.len() || normalized[normalized.len() - 1] != '\n' {
+        spans.push((start, normalized.len()))
+    }
+    spans
+}
+
+priv fn lines_legacy_count(data: [u8]) -> u64 {
+    lines_legacy_spans(lines_legacy_normalized(data).view_of()).len()
+}
+
+priv fn lines_legacy_hash(data: [u8], line_start: u64, line_end: u64) -> str {
+    let normalized = lines_legacy_normalized(data)
+    let spans = lines_legacy_spans(normalized.view_of())
+    let selected = std.bytes.Bytes.new()
+    for line in line_start..=line_end {
+        if line > line_start {
+            selected.push_byte('\n')
+        }
+        let span = spans[line - 1]
+        selected.push_bytes(normalized.view_of()[span.0..span.1])
+    }
+    if selected.len() > 0 {
+        selected.push_byte('\n')
+    }
+    lines_span_hash(selected.view_of())
+}
+
+priv fn lines_span_hash(bytes: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+priv fn lines_check_legacy_case(data: [u8]) {
+    let want = lines_legacy_count(data)
+    let got = count_lines(data)
+    assert got == want
+    if got == 0 {
+        return
+    }
+    for line_start in 1..=got {
+        for line_end in line_start..=got {
+            assert hash_selected_lines(data, line_start, line_end) == lines_legacy_hash(data, line_start, line_end)
+        }
+    }
+}
+
+priv fn lines_check_window_case(data: [u8]) {
+    let starts = line_starts(data)
+    let total = count_lines(data)
+    assert total == starts.len()
+    if total == 0 {
+        return
+    }
+    for line_start in 1..=total {
+        for line_end in line_start..=total {
+            assert window_hash(data, starts, line_start, line_end) == hash_selected_lines(data, line_start, line_end)
+        }
+    }
+}
+
+priv fn lines_append_repeat(mut out: Vec<u8>, byte: u8, count: u64) {
+    let i: u64 = 0
+    while i < count {
+        out.push(byte)
+        i += 1
+    }
+}
+
+priv fn lines_next(state: u64) -> u64 {
+    let x = state
+    x ^= x << 13
+    x ^= x >> 7
+    x ^= x << 17
+    x
+}
+
+priv fn lines_random_inputs(alphabet: [u8], iterations: u64, max_length: u64, seed: u64) {
+    let state = seed
+    for _ in 0..iterations {
+        state = lines_next(state)
+        let length = state % max_length
+        let data: Vec<u8> = []
+        for _ in 0..length {
+            state = lines_next(state)
+            data.push(alphabet[state % alphabet.len()])
+        }
+        lines_check_legacy_case(data)
+    }
+}
+
+test "streaming line scan matches legacy table" {
+    lines_check_legacy_case(b"")
+    lines_check_legacy_case(b"abc")
+    lines_check_legacy_case(b"abc\n")
+    lines_check_legacy_case(b"\n")
+    lines_check_legacy_case(b"a\nb")
+    lines_check_legacy_case(b"a\nb\n")
+    lines_check_legacy_case(b"a\n\n")
+    lines_check_legacy_case(b"\n\n")
+    lines_check_legacy_case(b"a\r\nb\r\n")
+    lines_check_legacy_case(b"a\r\nb")
+    lines_check_legacy_case(b"a\rb\nc\r")
+    lines_check_legacy_case(b"a\r\r\nb")
+    lines_check_legacy_case(b"a\r\n\r\nb\r\n")
+    lines_check_legacy_case(b"\r\nb")
+    lines_check_legacy_case(b"a\nb\r")
+    lines_check_legacy_case(b"\r\n")
+    lines_check_legacy_case(b"\r\n\r\n")
+    lines_check_legacy_case(b"h\xc3\xa9llo\nw\xc3\xb6rld\xf0\x9f\x8e\x89\n")
+    lines_check_legacy_case(b"h\xc3\xa9llo\r\nw\xc3\xb6rld\xf0\x9f\x8e\x89\r\n")
+    let long: Vec<u8> = []
+    lines_append_repeat(mut long, 'x', 100000)
+    long.push('\n')
+    lines_append_repeat(mut long, 'y', 50000)
+    lines_check_legacy_case(long)
+}
+
+test "streaming line scan matches legacy randomized" {
+    lines_random_inputs(b"ab\n\r\r \xe9\xff", 2000, 64, 1)
+}
+
+test "streaming line scan matches legacy over generated line endings" {
+    lines_random_inputs(b"ab\r\n", 500, 32, 7)
+}
+
+test "window hash matches reference hashing" {
+    lines_check_window_case(b"")
+    lines_check_window_case(b"\n")
+    lines_check_window_case(b"\n\n")
+    lines_check_window_case(b"a")
+    lines_check_window_case(b"a\n")
+    lines_check_window_case(b"a\nb\n")
+    lines_check_window_case(b"a\n\nb\n")
+    lines_check_window_case(b"a\r\nb\r\n")
+    lines_check_window_case(b"a\r\nb")
+    lines_check_window_case(b"a\r\n\r\nb\r\n")
+    lines_check_window_case(b"a\rb\n")
+    lines_check_window_case(b"a\rb")
+    lines_check_window_case(b"a\nb\r")
+    lines_check_window_case(b"b\r")
+    lines_check_window_case(b"\r")
+    lines_check_window_case(b"a\r\nb\r")
+    lines_check_window_case(b"h\xc3\xa9llo\n\xf0\x9f\x8e\x89\n")
+    lines_check_window_case(b"x\xff\xfey\n")
+    lines_check_window_case(b"\xff\n\xfe\n")
+    lines_check_window_case(b"one\ntwo\nthree\nfour\nfive\n")
+    lines_check_window_case(b"one\r\ntwo\r\nthree\r\nfour\r\nfive")
+    lines_check_window_case(b" \n\t\n\n  \n")
+    let sparse: Vec<u8> = []
+    sparse.push('a')
+    lines_append_repeat(mut sparse, '\n', 8)
+    sparse.push('b')
+    sparse.push('\n')
+    lines_check_window_case(sparse)
+    let repeated: Vec<u8> = []
+    for _ in 0..40 {
+        repeated.push_bytes(b"long line payload\n")
+    }
+    lines_check_window_case(repeated)
+}
+
+test "window hash keeps trailing carriage return on unterminated line" {
+    let data: [u8] = b"a\nb\r"
+    let starts = line_starts(data)
+    assert count_lines(data) == 2
+    let got = window_hash(data, starts, 2, 2)
+    let want = hash_selected_lines(data, 2, 2)
+    assert got == want
+    assert got == lines_span_hash(b"b\r\n")
+    assert got != lines_span_hash(b"b\n")
+}
+
+test "expected hash normalizes and rejects invalid values" {
+    let upper = "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789"
+    let lower = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+    assert (expected_hash(lower) ?? "bad") == lower
+    assert (expected_hash(upper) ?? "bad") == lower
+    assert (expected_hash("sha256:${upper}") ?? "bad") == lower
+    assert (expected_hash("sha256:${lower}") ?? "bad") == lower
+    let short = try { expected_hash("abc")?; "no error" } catch { fault.Failed { text } => text }
+    assert short == "invalid SHA-256 content hash \"abc\""
+    let bad_hex = try { expected_hash("g${lower[1..]}")?; "no error" } catch { fault.Failed { text } => text }
+    assert bad_hex == "invalid SHA-256 content hash \"g${lower[1..]}\""
+    let bad_prefix = try { expected_hash("SHA256:${lower}")?; "no error" } catch { fault.Failed { text } => text }
+    assert bad_prefix == "invalid SHA-256 content hash \"SHA256:${lower}\""
+}

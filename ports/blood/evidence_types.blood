@@ -1,0 +1,32 @@
+// What evidence verification reports.
+namespace evidence
+
+/// How one evidence span fared.
+@derive(Copy, Eq)
+pub enum Status {
+    Verified
+    Failed
+    Skipped
+}
+
+/// The result of checking one evidence span. `message` is empty when it was verified.
+pub struct Verification {
+    pub evidence_id: str
+    pub path: str
+    pub status: Status
+    pub expected_hash: str = ""
+    pub actual_hash: str = ""
+    pub line_start: i64 = 0
+    pub line_end: i64 = 0
+    pub message: str = ""
+}
+
+/// The verification of every span in a packet.
+pub struct Report {
+    pub repo_root: str = ""
+    pub ok: bool
+    pub results: Vec<Verification>
+    pub verified_count: u64 = 0
+    pub failed_count: u64 = 0
+    pub skipped_count: u64 = 0
+}

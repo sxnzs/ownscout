@@ -1,0 +1,270 @@
+// Ported node verify CLI tests: results, precedence, ledger append and relocation.
+namespace cli
+
+priv fn cli_node_test_in_order(text: str, first: str, second: str) -> bool {
+    let first_at = std.text.find_sub_in(text, 0, text.len(), first) ?? std.u64.MAX
+    let second_at = std.text.find_sub_in(text, 0, text.len(), second) ?? std.u64.MAX
+    first_at != std.u64.MAX && second_at != std.u64.MAX && first_at < second_at
+}
+
+priv fn cli_node_test_nodes_one() -> str {
+    "[{\"node_id\":\"build\",\"depends_on\":[],\"verifier\":\"evidence.current\",\"evidence_ids\":[\"evidence-1\"]}]"
+}
+
+priv fn cli_node_test_nodes_two() -> str {
+    "[{\"node_id\":\"a\",\"depends_on\":[],\"verifier\":\"evidence.current\",\"evidence_ids\":[\"evidence-1\"]},{\"node_id\":\"b\",\"depends_on\":[\"a\"],\"verifier\":\"evidence.current\",\"evidence_ids\":[\"evidence-1\"]}]"
+}
+
+priv fn cli_node_test_write_envelope(
+    path: str,
+    packet: str,
+    envelope_id: str,
+    nodes: str,
+) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, cli_run_test_envelope(packet, envelope_id, nodes))?
+    path.clone()
+}
+
+test "cli node verify success human and json" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("cli-node-success")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let repo = gofs.join(root, "repo")
+        let working = gofs.join(root, "work")
+        std.sys.Fs.create_dir(repo)?
+        std.sys.Fs.create_dir(working)?
+        std.sys.write_text(gofs.join(repo, "notes.txt"), "alpha\nbeta\ngamma\n")?
+
+        let packet = gofs.join(working, "packet.json")
+        std.sys.write_text(packet, CLI_RUN_TEST_VALID)?
+        let envelope = gofs.join(working, "envelope.json")
+        cli_node_test_write_envelope(envelope, CLI_RUN_TEST_VALID, "envelope-1", cli_node_test_nodes_one())?
+        let ledger = gofs.join(working, "ledger.jsonl")
+        let args: Vec<str> = [
+            "node",
+            "verify",
+            "--repo",
+            repo.clone(),
+            "--packet",
+            packet.clone(),
+            "--envelope",
+            envelope.clone(),
+            "--ledger",
+            ledger.clone(),
+        ]
+
+        let (code, output) = cli_run_test_run(args, working)
+        assert code == 0
+        assert output.contains("all nodes are evidence_current")
+        assert output.contains("node \"build\": evidence_current")
+
+        let json_args = args.clone()
+        json_args.push("--json")
+        let (json_code, json_output) = cli_run_test_run(json_args, working)
+        assert json_code == 0
+        assert cli_run_test_json_stable(json_output, "node verify", true)
+        assert json_output.contains("all nodes are evidence_current")
+        assert json_output.contains("node \\\"build\\\": evidence_current")
+    }
+}
+
+test "cli node verify invalid envelope is exit two" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("cli-node-invalid-envelope")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let repo = gofs.join(root, "repo")
+        let working = gofs.join(root, "work")
+        std.sys.Fs.create_dir(repo)?
+        std.sys.Fs.create_dir(working)?
+        std.sys.write_text(gofs.join(repo, "notes.txt"), "alpha\nbeta\ngamma\n")?
+        let packet = gofs.join(working, "packet.json")
+        std.sys.write_text(packet, CLI_RUN_TEST_VALID)?
+        let envelope = gofs.join(working, "envelope.json")
+        std.sys.write_text(envelope, "{\"unexpected_secret\":\"DO_NOT_PRINT\"}")?
+        let ledger = gofs.join(working, "ledger.jsonl")
+        let args: Vec<str> = [
+            "node",
+            "verify",
+            "--repo",
+            repo,
+            "--packet",
+            packet,
+            "--envelope",
+            envelope,
+            "--ledger",
+            ledger.clone(),
+        ]
+
+        let (code, output) = cli_run_test_run(args, working)
+        assert code == 2
+        assert !output.contains("DO_NOT_PRINT")
+
+        let json_args = args.clone()
+        json_args.push("--json")
+        let (json_code, json_output) = cli_run_test_run(json_args, working)
+        assert json_code == 2
+        assert !json_output.contains("DO_NOT_PRINT")
+        assert cli_run_test_json_stable(json_output, "node verify", false)
+        assert json_output.contains("envelope could not be parsed")
+        assert !cli_run_test_exists(ledger)
+    }
+}
+
+test "cli node verify invalid packet contract is exit two" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("cli-node-invalid-packet")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let repo = gofs.join(root, "repo")
+        let working = gofs.join(root, "work")
+        std.sys.Fs.create_dir(repo)?
+        std.sys.Fs.create_dir(working)?
+        std.sys.write_text(gofs.join(repo, "notes.txt"), "alpha\nbeta\ngamma\n")?
+        let packet = gofs.join(working, "packet.json")
+        std.sys.write_text(packet, CLI_RUN_TEST_VALID)?
+        let envelope = gofs.join(working, "envelope.json")
+        cli_node_test_write_envelope(envelope, CLI_RUN_TEST_VALID, "envelope-1", cli_node_test_nodes_one())?
+        let ledger = gofs.join(working, "ledger.jsonl")
+        let variant = CLI_RUN_TEST_VALID.replace("\"outcome\":\"complete\"", "\"outcome\":\"impossible\"")
+        std.sys.write_text(packet, variant)?
+        let args: Vec<str> = [
+            "node",
+            "verify",
+            "--repo",
+            repo,
+            "--packet",
+            packet,
+            "--envelope",
+            envelope,
+            "--ledger",
+            ledger.clone(),
+        ]
+
+        let (code, output) = cli_run_test_run(args, working)
+        assert code == 2
+        assert output.contains("packet contract failed")
+
+        let json_args = args.clone()
+        json_args.push("--json")
+        let (json_code, json_output) = cli_run_test_run(json_args, working)
+        assert json_code == 2
+        assert json_output.contains("packet contract failed")
+        assert !cli_run_test_exists(ledger)
+    }
+}
+
+test "cli node verify invalid input precedence" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("cli-node-precedence")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let repo = gofs.join(root, "repo")
+        let working = gofs.join(root, "work")
+        std.sys.Fs.create_dir(repo)?
+        std.sys.Fs.create_dir(working)?
+        std.sys.write_text(gofs.join(repo, "notes.txt"), "alpha\nbeta\ngamma\n")?
+
+        let valid_packet = gofs.join(working, "packet-valid.json")
+        std.sys.write_text(valid_packet, CLI_RUN_TEST_VALID)?
+        let modifying_packet = gofs.join(working, "packet-invalid.json")
+        let variant = CLI_RUN_TEST_VALID.replace("\"outcome\":\"complete\"", "\"outcome\":\"impossible\"")
+        std.sys.write_text(modifying_packet, variant)?
+        let malformed = gofs.join(working, "malformed.json")
+        std.sys.write_text(malformed, "{\"packet_id\":")?
+        let valid_envelope = gofs.join(working, "envelope-valid.json")
+        cli_node_test_write_envelope(valid_envelope, CLI_RUN_TEST_VALID, "envelope-1", cli_node_test_nodes_one())?
+        let missing = gofs.join(working, "missing.json")
+        let missing_repo = gofs.join(root, "repo-missing")
+        let ledger = gofs.join(working, "ledger.jsonl")
+
+        let cases: Vec<(str, str, str)> = [
+            (missing.clone(), missing.clone(), repo.clone()),
+            (malformed.clone(), missing.clone(), repo.clone()),
+            (malformed.clone(), malformed.clone(), repo.clone()),
+            (modifying_packet.clone(), malformed.clone(), repo.clone()),
+            (valid_packet.clone(), malformed.clone(), missing_repo.clone()),
+            (valid_packet.clone(), valid_envelope.clone(), missing_repo.clone()),
+        ]
+        let wants: Vec<str> = [
+            "packet could not be loaded",
+            "envelope could not be loaded",
+            "packet could not be decoded",
+            "packet contract failed",
+            "envelope could not be parsed",
+            "repository could not be checked",
+        ]
+        for i in 0..cases.len() {
+            let packet_path = cases[i].0.clone()
+            let envelope_path = cases[i].1.clone()
+            let repo_path = cases[i].2.clone()
+            let args: Vec<str> = [
+                "node",
+                "verify",
+                "--repo",
+                repo_path,
+                "--packet",
+                packet_path,
+                "--envelope",
+                envelope_path,
+                "--ledger",
+                ledger.clone(),
+            ]
+            let (code, output) = cli_run_test_run(args, root)
+            assert code == 2
+            assert output.contains(wants[i].clone())
+        }
+        assert !cli_run_test_exists(ledger)
+    }
+}
+
+test "cli node verify failed and blocked results are appended in order" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("cli-node-order")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let repo = gofs.join(root, "repo")
+        let working = gofs.join(root, "work")
+        std.sys.Fs.create_dir(repo)?
+        std.sys.Fs.create_dir(working)?
+        std.sys.write_text(gofs.join(repo, "notes.txt"), "alpha\nbeta\ngamma\n")?
+
+        let stale_packet = cli_run_test_packet_with_hash(CLI_RUN_TEST_VALID, CLI_RUN_TEST_ZEROS)
+        let packet = gofs.join(working, "packet.json")
+        std.sys.write_text(packet, stale_packet)?
+        let envelope = gofs.join(working, "envelope.json")
+        cli_node_test_write_envelope(envelope, stale_packet, "envelope-failed", cli_node_test_nodes_two())?
+        let ledger = gofs.join(working, "ledger.jsonl")
+        let args: Vec<str> = [
+            "node",
+            "verify",
+            "--repo",
+            repo,
+            "--packet",
+            packet,
+            "--envelope",
+            envelope,
+            "--ledger",
+            ledger.clone(),
+            "--json",
+        ]
+        let (code, output) = cli_run_test_run(args, working)
+        assert code == 1
+        assert cli_run_test_json_stable(output, "node verify", false)
+        assert output.contains("failed")
+        assert output.contains("blocked")
+        assert cli_node_test_in_order(output, "node \\\"a\\\"", "node \\\"b\\\"")
+        assert output.contains("node \\\"a\\\": failed")
+        assert output.contains("node \\\"b\\\": blocked")
+
+        let ledger_text = std.sys.Fs.read_text(ledger)?
+        assert cli_node_test_in_order(
+            ledger_text,
+            "\"node_id\":\"a\",\"status\":\"failed\"",
+            "\"node_id\":\"b\",\"status\":\"blocked\"",
+        )
+        assert ledger_text.contains("\"node_results\":[{\"node_id\":\"a\",\"status\":\"failed\"")
+        assert ledger_text.contains("{\"node_id\":\"b\",\"status\":\"blocked\"")
+    }
+}

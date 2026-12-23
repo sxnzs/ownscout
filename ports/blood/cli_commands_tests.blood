@@ -1,0 +1,314 @@
+// Checks the command table, help texts and usage metadata against the reference.
+namespace cli
+
+priv fn table_leaf(group: str, leaf: str) -> Option<Leaf> {
+    if find_group(group) is .Some(g) {
+        return g.find_leaf(leaf)
+    }
+    .None
+}
+
+priv fn list_text(xs: Vec<str>) -> str {
+    std.text.join(xs, " ")
+}
+
+test "root help matches the reference byte for byte" {
+    let want = "OwnScout — verified local context and evidence\n\nUsage:\n  ownscout doctor\n  ownscout version\n  ownscout context --repo <dir> --query <question> [--limit N] [--budget-bytes N] [--tests] [--cache] [--with-packet] [--json]\n  ownscout context expand --repo <dir> --ref <ref> [--budget-bytes N] [--with-packet] [--json]\n  ownscout collect --repo <dir> --query <literal> [--ext <ext>] [--limit N] [--json]\n  ownscout contract validate --packet <file> [--json]\n  ownscout evidence verify --repo <dir> --packet <file> [--relocate] [--json]\n  ownscout ledger verify --ledger <file> [--json]\n  ownscout ledger rotate --ledger <file> [--json]\n  ownscout node bind --packet <file> [--json]\n  ownscout node verify --repo <dir> --packet <file> --envelope <file> --ledger <file> [--relocate] [--json]\n\nUse \"ownscout <command> --help\" for command details.\n"
+    assert help_for(["--help"]) == want
+    assert help_for(["-h"]) == want
+    assert help_for(["bogus", "--help"]) == want
+}
+
+test "root usage omits the final newline" {
+    let want = "OwnScout — verified local context and evidence\n\nUsage:\n  ownscout doctor\n  ownscout version\n  ownscout context --repo <dir> --query <question> [--limit N] [--budget-bytes N] [--tests] [--cache] [--with-packet] [--json]\n  ownscout context expand --repo <dir> --ref <ref> [--budget-bytes N] [--with-packet] [--json]\n  ownscout collect --repo <dir> --query <literal> [--ext <ext>] [--limit N] [--json]\n  ownscout contract validate --packet <file> [--json]\n  ownscout evidence verify --repo <dir> --packet <file> [--relocate] [--json]\n  ownscout ledger verify --ledger <file> [--json]\n  ownscout ledger rotate --ledger <file> [--json]\n  ownscout node bind --packet <file> [--json]\n  ownscout node verify --repo <dir> --packet <file> --envelope <file> --ledger <file> [--relocate] [--json]\n\nUse \"ownscout <command> --help\" for command details."
+    assert root_usage() == want
+}
+
+test "doctor help matches the reference byte for byte" {
+    assert help_for(["doctor", "--help"]) == "Usage: ownscout doctor\n\nChecks that the local CLI is ready.\n\nNext action: run this command without additional arguments.\n"
+}
+
+test "version help matches the reference byte for byte" {
+    assert help_for(["version", "--help"]) == "Usage: ownscout version\n\nPrints the OwnScout version.\n"
+}
+
+test "context group help matches the reference byte for byte" {
+    let want = "Usage: ownscout context --repo <dir> --query <question> [--limit N] [--budget-bytes N] [--tests] [--cache] [--with-packet] [--json]\n       ownscout context expand --repo <dir> --ref <ref> [--budget-bytes N] [--with-packet] [--json]\n\nBuilds verified, budgeted Go context slices from a working tree.\n\nNext action: provide --repo and a question or symbol with --query.\n"
+    assert help_for(["context", "--help"]) == want
+}
+
+test "context expand help matches the reference byte for byte" {
+    assert help_for(["context", "expand", "--help"]) == "Usage: ownscout context expand --repo <dir> --ref <ref> [--budget-bytes N] [--with-packet] [--json]\n\nExpands one reference from context to its full declaration after checking the whole file is unchanged.\n"
+}
+
+test "collect help matches the reference byte for byte" {
+    assert help_for(["collect", "--help"]) == "Usage: ownscout collect --repo <dir> --query <literal> [--ext <ext>] [--limit N] [--json]\n\nCollects verified literal search hits into a packet-v1 document.\n\nNext action: provide --repo and a single-line literal with --query.\n"
+}
+
+test "contract group help matches the reference byte for byte" {
+    assert help_for(["contract", "--help"]) == "Usage: ownscout contract validate --packet <file> [--json]\n\nValidates packet structure and outcome rules.\n"
+}
+
+test "contract validate help matches the reference byte for byte" {
+    assert help_for(["contract", "validate", "--help"]) == "Usage: ownscout contract validate --packet <file> [--json]\n\nReads and validates one JSON packet without printing its contents.\n\nNext action: provide --packet with a readable packet file.\n"
+    assert help_for(["contract", "validate", "bogus", "--help"]) == "Usage: ownscout contract validate --packet <file> [--json]\n\nReads and validates one JSON packet without printing its contents.\n\nNext action: provide --packet with a readable packet file.\n"
+    assert help_for(["contract", "bogus", "--help"]) == "Usage: ownscout contract validate --packet <file> [--json]\n\nValidates packet structure and outcome rules.\n"
+}
+
+test "evidence group help matches the reference byte for byte" {
+    assert help_for(["evidence", "--help"]) == "Usage: ownscout evidence verify --repo <dir> --packet <file> [--relocate] [--json]\n\nVerifies packet evidence spans against a local repository.\n"
+}
+
+test "evidence verify help matches the reference byte for byte" {
+    assert help_for(["evidence", "verify", "--help"]) == "Usage: ownscout evidence verify --repo <dir> --packet <file> [--relocate] [--json]\n\nValidates the packet, then checks each evidence span locally. With --relocate, a failed span is also searched for the recorded content fingerprint and the failure names where that content now lives.\n\nNext action: provide both paths and rerun.\n"
+}
+
+test "ledger group help matches the reference byte for byte" {
+    assert help_for(["ledger", "--help"]) == "Usage: ownscout ledger verify --ledger <file> [--json]\n       ownscout ledger rotate --ledger <file> [--json]\n\nAudits or archives an append-only ledger.\n"
+}
+
+test "ledger verify help matches the reference byte for byte" {
+    assert help_for(["ledger", "verify", "--help"]) == "Usage: ownscout ledger verify --ledger <file> [--json]\n\nReplays the SHA-256 ledger chain without opening or modifying it.\n\nNext action: provide --ledger with a readable ledger file.\n"
+}
+
+test "ledger rotate help matches the reference byte for byte" {
+    assert help_for(["ledger", "rotate", "--help"]) == "Usage: ownscout ledger rotate --ledger <file> [--json]\n\nAudits the chain, then renames the ledger to <file>.<tip8> so the next verification starts a fresh chain.\n\nNext action: provide --ledger with a readable, non-empty ledger file.\n"
+}
+
+test "node group help matches the reference byte for byte" {
+    assert help_for(["node", "--help"]) == "Usage: ownscout node bind --packet <file> [--json]\n       ownscout node verify --repo <dir> --packet <file> --envelope <file> --ledger <file> [--relocate] [--json]\n\nBinds packets or verifies a node-envelope-v1 graph against fresh repository evidence.\n"
+}
+
+test "node bind help matches the reference byte for byte" {
+    assert help_for(["node", "bind", "--help"]) == "Usage: ownscout node bind --packet <file> [--json]\n\nComputes the canonical packet binding for a strictly decoded packet.\n\nNext action: provide --packet with a readable packet file.\n"
+}
+
+test "node verify help matches the reference byte for byte" {
+    assert help_for(["node", "verify", "--help"]) == "Usage: ownscout node verify --repo <dir> --packet <file> --envelope <file> --ledger <file> [--relocate] [--json]\n\nStrictly validates the packet and node-envelope-v1 graph, verifies fresh evidence, evaluates in deterministic graph order, and appends every result once. With --relocate, failed evidence details include matching locations when available.\n\nNext action: provide all four paths and rerun.\n"
+}
+
+test "default leaf help text matches the reference byte for byte" {
+    if find_group("context") is .Some(g) {
+        if g.default_leaf is .Some(l) {
+            assert l.help_text() == "Usage: ownscout context --repo <dir> --query <question> [--limit N] [--budget-bytes N] [--tests] [--cache] [--with-packet] [--json]\n\nRanks Go declarations by a question or identifier and returns verified excerpts with expand references. Requires Git, bfd and bgrep on PATH."
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    if find_group("collect") is .Some(g) {
+        if g.default_leaf is .Some(l) {
+            assert l.help_text() == "Usage: ownscout collect --repo <dir> --query <literal> [--ext <ext>] [--limit N] [--json]\n\nSearches a Git working-tree root with bfd and bgrep, hashes each matching line, rechecks it, and emits one verified packet-v1 JSON document on stdout."
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "no command text matches the reference byte for byte" {
+    let want = "error: a command is required\n\nOwnScout — verified local context and evidence\n\nUsage:\n  ownscout doctor\n  ownscout version\n  ownscout context --repo <dir> --query <question> [--limit N] [--budget-bytes N] [--tests] [--cache] [--with-packet] [--json]\n  ownscout context expand --repo <dir> --ref <ref> [--budget-bytes N] [--with-packet] [--json]\n  ownscout collect --repo <dir> --query <literal> [--ext <ext>] [--limit N] [--json]\n  ownscout contract validate --packet <file> [--json]\n  ownscout evidence verify --repo <dir> --packet <file> [--relocate] [--json]\n  ownscout ledger verify --ledger <file> [--json]\n  ownscout ledger rotate --ledger <file> [--json]\n  ownscout node bind --packet <file> [--json]\n  ownscout node verify --repo <dir> --packet <file> --envelope <file> --ledger <file> [--relocate] [--json]\n\nUse \"ownscout <command> --help\" for command details.\n\nNext action: run 'ownscout --help'.\n"
+    assert no_command_text() == want
+}
+
+test "doctor text matches the reference byte for byte" {
+    assert doctor_text() == "OwnScout doctor: ok\n\nChecks:\n  ✓ CLI is available\n  ✓ local-only mode\n  ✓ repository mutation disabled\n\nNext action: run a contract validation or evidence verification.\n"
+}
+
+test "version text matches the reference byte for byte" {
+    assert version_text() == "ownscout 0.1.0\n"
+}
+
+test "with article picks a or an from the first letter" {
+    assert with_article("contract") == "a contract"
+    assert with_article("evidence") == "an evidence"
+    assert with_article("ledger") == "a ledger"
+    assert with_article("node") == "a node"
+    assert with_article("apple") == "an apple"
+    assert with_article("unit") == "an unit"
+}
+
+test "command table keeps the reference order and handlers" {
+    let gs = commands()
+    let names: Vec<str> = []
+    for g in gs {
+        names.push(g.name.clone())
+    }
+    assert list_text(names) == "doctor version context collect contract evidence ledger node"
+    if find_group("doctor") is .Some(g) {
+        assert g.direct is .Some(.Doctor)
+        assert g.default_leaf is .None
+        assert g.leaves.len() == 0
+        assert g.usage == "ownscout doctor"
+    } else {
+        assert false
+    }
+    if find_group("version") is .Some(g) {
+        assert g.direct is .Some(.Version)
+        assert g.default_leaf is .None
+        assert g.leaves.len() == 0
+        assert g.usage == "ownscout version"
+    } else {
+        assert false
+    }
+    if find_group("context") is .Some(g) {
+        assert g.direct is .None
+        assert g.default_leaf is .Some(_)
+        assert g.leaves.len() == 1
+        assert g.leaves[0].handler == .GoOnly
+        if g.default_leaf is .Some(l) {
+            assert l.handler == .GoOnly
+        }
+    } else {
+        assert false
+    }
+    if find_group("collect") is .Some(g) {
+        assert g.direct is .None
+        assert g.default_leaf is .Some(_)
+        assert g.leaves.len() == 0
+    } else {
+        assert false
+    }
+    if table_leaf("contract", "validate") is .Some(l) {
+        assert l.handler == .ContractValidate
+    } else {
+        assert false
+    }
+    if table_leaf("evidence", "verify") is .Some(l) {
+        assert l.handler == .EvidenceVerify
+    } else {
+        assert false
+    }
+    if table_leaf("ledger", "verify") is .Some(l) {
+        assert l.handler == .LedgerVerify
+    } else {
+        assert false
+    }
+    if table_leaf("ledger", "rotate") is .Some(l) {
+        assert l.handler == .LedgerRotate
+    } else {
+        assert false
+    }
+    if table_leaf("node", "bind") is .Some(l) {
+        assert l.handler == .NodeBind
+    } else {
+        assert false
+    }
+    if table_leaf("node", "verify") is .Some(l) {
+        assert l.handler == .NodeVerify
+    } else {
+        assert false
+    }
+}
+
+test "unknown command has no group" {
+    assert find_group("nope") is .None
+}
+
+test "contract validate table entry for missing packet" {
+    if table_leaf("contract", "validate") is .Some(l) {
+        assert l.name == "validate"
+        assert l.usage == "ownscout contract validate --packet <file> [--json]"
+        assert list_text(l.valued) == "--packet"
+        assert list_text(l.switches) == ""
+        assert list_text(l.required) == "--packet"
+        assert l.missing == "missing required --packet <file>"
+    } else {
+        assert false
+    }
+}
+
+test "evidence verify table entry for missing packet" {
+    if table_leaf("evidence", "verify") is .Some(l) {
+        assert l.usage == "ownscout evidence verify --repo <dir> --packet <file> [--relocate] [--json]"
+        assert list_text(l.valued) == "--repo --packet"
+        assert list_text(l.switches) == "--relocate"
+        assert list_text(l.required) == "--repo --packet"
+        assert l.missing == "both --repo <dir> and --packet <file> are required"
+    } else {
+        assert false
+    }
+}
+
+test "ledger verify table entry for unknown and missing flags" {
+    if table_leaf("ledger", "verify") is .Some(l) {
+        assert l.usage == "ownscout ledger verify --ledger <file> [--json]"
+        assert list_text(l.valued) == "--ledger"
+        assert list_text(l.switches) == ""
+        assert list_text(l.required) == "--ledger"
+        assert l.missing == ""
+    } else {
+        assert false
+    }
+}
+
+test "ledger rotate table entry for unknown and missing flags" {
+    if table_leaf("ledger", "rotate") is .Some(l) {
+        assert l.usage == "ownscout ledger rotate --ledger <file> [--json]"
+        assert list_text(l.valued) == "--ledger"
+        assert list_text(l.switches) == ""
+        assert list_text(l.required) == "--ledger"
+        assert l.missing == ""
+    } else {
+        assert false
+    }
+}
+
+test "node bind table entry for unknown and missing flags" {
+    if table_leaf("node", "bind") is .Some(l) {
+        assert l.usage == "ownscout node bind --packet <file> [--json]"
+        assert list_text(l.valued) == "--packet"
+        assert list_text(l.switches) == ""
+        assert list_text(l.required) == "--packet"
+        assert l.missing == ""
+    } else {
+        assert false
+    }
+}
+
+test "node verify table entry for unknown and missing flags" {
+    if table_leaf("node", "verify") is .Some(l) {
+        assert l.usage == "ownscout node verify --repo <dir> --packet <file> --envelope <file> --ledger <file> [--relocate] [--json]"
+        assert list_text(l.valued) == "--repo --packet --envelope --ledger"
+        assert list_text(l.switches) == "--relocate"
+        assert list_text(l.required) == "--repo --packet --envelope --ledger"
+        assert l.missing == ""
+    } else {
+        assert false
+    }
+}
+
+test "group subcommands resolve and reject unknown leaves" {
+    if find_group("contract") is .Some(g) {
+        assert g.find_leaf("validate") is .Some(_)
+        assert g.find_leaf("bogus") is .None
+        assert with_article(g.name) == "a contract"
+    } else {
+        assert false
+    }
+    if find_group("evidence") is .Some(g) {
+        assert g.find_leaf("verify") is .Some(_)
+        assert g.find_leaf("bogus") is .None
+        assert with_article(g.name) == "an evidence"
+    } else {
+        assert false
+    }
+    if find_group("ledger") is .Some(g) {
+        assert g.find_leaf("verify") is .Some(_)
+        assert g.find_leaf("rotate") is .Some(_)
+        assert g.find_leaf("bogus") is .None
+        assert with_article(g.name) == "a ledger"
+    } else {
+        assert false
+    }
+    if find_group("node") is .Some(g) {
+        assert g.find_leaf("bind") is .Some(_)
+        assert g.find_leaf("verify") is .Some(_)
+        assert g.find_leaf("bogus") is .None
+        assert with_article(g.name) == "a node"
+    } else {
+        assert false
+    }
+}

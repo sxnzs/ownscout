@@ -1,0 +1,246 @@
+// Go's os file primitives and readBounded over the Blood OS layer.
+namespace gofs
+
+/// One failed path operation, with Go's op, path and errno code.
+pub struct PathError {
+    pub op: str
+    pub path: str
+    pub code: i32
+}
+
+/// The Go text of e: `op path: message`.
+pub fn PathError.text(e: PathError) -> str {
+    "${e.op} ${e.path}: ${errno_text(e.code)}"
+}
+
+/// Whether e failed because the path does not exist (only ENOENT).
+pub fn PathError.missing(e: PathError) -> bool {
+    e.code == std.os.ENOENT
+}
+
+/// File identity and metadata as Go's os.FileInfo exposes it.
+@derive(Copy)
+pub struct Info {
+    pub dev: u64
+    pub ino: u64
+    pub mode: u16
+    pub size: i64
+    pub nlink: u64
+}
+
+priv const OSFILES_S_IFMT: u16 = 0o170000
+priv const OSFILES_S_IFREG: u16 = 0o100000
+priv const OSFILES_S_IFDIR: u16 = 0o040000
+priv const OSFILES_S_IFLNK: u16 = 0o120000
+
+/// Whether i names a regular file.
+pub fn Info.is_regular(i: Info) -> bool {
+    (i.mode & OSFILES_S_IFMT) == OSFILES_S_IFREG
+}
+
+/// Whether i names a directory.
+pub fn Info.is_dir(i: Info) -> bool {
+    (i.mode & OSFILES_S_IFMT) == OSFILES_S_IFDIR
+}
+
+/// Whether i names a symbolic link.
+pub fn Info.is_symlink(i: Info) -> bool {
+    (i.mode & OSFILES_S_IFMT) == OSFILES_S_IFLNK
+}
+
+/// Go's os.SameFile: same device and inode.
+pub fn same_file(a: Info, b: Info) -> bool {
+    a.dev == b.dev && a.ino == b.ino
+}
+
+priv fn osfiles_info(st: std.sys.CStat) -> Info {
+    Info {
+        dev: std.sys.stat_dev(st),
+        ino: std.sys.stat_ino(st),
+        mode: std.sys.stat_mode(st),
+        size: std.sys.stat_size(st),
+        nlink: std.sys.stat_nlink(st),
+    }
+}
+
+/// Go's os.Lstat: metadata for path itself, not a link's target.
+pub fn lstat(path: str) -> Info needs { std.os.Libc } fails { PathError } {
+    let st = try {
+        std.os.lstat(path)?
+    } catch {
+        std.os.Errno { code } => fail PathError { op: "lstat", path: path.clone(), code },
+    };
+    osfiles_info(st)
+}
+
+/// Go's os.Stat: metadata for path, following symbolic links.
+pub fn stat(path: str) -> Info needs { std.os.Libc } fails { PathError } {
+    let st = try {
+        std.os.stat_bytes(path)?
+    } catch {
+        std.os.Errno { code } => fail PathError { op: "stat", path: path.clone(), code },
+    };
+    osfiles_info(st)
+}
+
+/// Go's os.File.Stat: metadata for the open descriptor fd.
+pub fn fstat(fd: std.os.Fd, path: str) -> Info needs { std.os.Libc } fails { PathError } {
+    let st = try {
+        fd.fstat()?
+    } catch {
+        std.os.Errno { code } => fail PathError { op: "stat", path: path.clone(), code },
+    };
+    osfiles_info(st)
+}
+
+/// Go's os.Readlink: the target text of the symbolic link at path.
+pub fn read_link(path: str) -> str needs { std.os.Libc } fails { PathError } {
+    let dir: std.os.DirFd = try {
+        std.os.DirFd.open_dir(if is_abs(path) { "/" } else { "." })?
+    } catch {
+        std.os.Errno { code } => fail PathError { op: "readlink", path: path.clone(), code },
+    };
+    defer std.os.DirFd.close_quiet(move dir)
+    loop (cap: u64 = 128) {
+        let buf: Vec<u8> = Vec.zeroed_u8(cap)
+        let got: u64 = try {
+            std.os.readlinkat(dir, path, mut buf.slice_mut(0, cap))?
+        } catch {
+            std.os.Errno { code } => fail PathError { op: "readlink", path: path.clone(), code },
+        };
+        if got < cap {
+            return std.text.from_utf8_lossy(buf[0..got])
+        };
+        continue(cap * 2)
+    }
+}
+
+/// Reads fd to end of file or to limit bytes, retrying interrupted reads.
+pub fn read_upto(fd: std.os.Fd, path: str, limit: u64) -> Vec<u8> needs { std.os.Libc } fails { PathError } {
+    let out: Vec<u8> = Vec.with_capacity_u8(if limit < 8192 { limit } else { 8192 })
+    if limit == 0 { return out }
+    let work: Vec<u8> = Vec.zeroed_u8(8192)
+    loop {
+        let want: u64 = limit - out.len()
+        if want == 0 { break }
+        let chunk: u64 = if want < 8192 { want } else { 8192 }
+        let got: Option<u64> = try {
+            Option.Some(fd.read(mut work.slice_mut(0, chunk))?)
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR {
+                    Option.None
+                } else {
+                    fail PathError { op: "read", path: path.clone(), code }
+                }
+            },
+        };
+        let n: u64 = if got is .Some(count) { count } else { continue };
+        if n == 0 { break }
+        out.push_bytes(work[0..n])
+    }
+    out
+}
+
+priv enum OsReadOutcome {
+    Done(Vec<u8>)
+    Failed(PathError)
+}
+
+priv fn osfiles_open_read(path: str) -> std.os.Fd needs { std.os.Libc } fails { PathError } {
+    try {
+        std.os.open(path, std.os.O_RDONLY, 0u32)?
+    } catch {
+        std.os.Errno { code } => fail PathError { op: "open", path: path.clone(), code },
+    }
+}
+
+/// Go's readBounded: read path within limit, with its exact error messages.
+pub fn read_bounded(path: str, kind: str, limit: u64) -> Vec<u8> needs { std.os.Libc } fails { fault.Failed } {
+    let fd: std.os.Fd = try {
+        osfiles_open_read(path)?
+    } catch {
+        PathError { code, .. } => {
+            let e = PathError { op: "open", path: path.clone(), code }
+            if e.missing() {
+                fail fault.Failed { text: "${kind} file ${gotext.quote(path)} does not exist" }
+            };
+            fail fault.Failed { text: "open ${kind} ${gotext.quote(path)}: ${e.text()}" }
+        },
+    };
+    let want: u64 = if limit == std.u64.MAX { limit } else { limit + 1 }
+    let outcome: OsReadOutcome = try {
+        let data = read_upto(fd, path, want)?
+        OsReadOutcome.Done(data)
+    } catch {
+        PathError { code, .. } => OsReadOutcome.Failed(PathError { op: "read", path: path.clone(), code }),
+    };
+    let close_code: i32 = try {
+        std.os.close(move fd)?;
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    };
+    match move outcome {
+        OsReadOutcome.Failed(e) => fail fault.Failed {
+            text: "read ${kind} ${gotext.quote(path)}: ${e.text()}",
+        },
+        OsReadOutcome.Done(data) => {
+            if close_code != 0 {
+                let pe = PathError { op: "close", path: path.clone(), code: close_code }
+                fail fault.Failed {
+                    text: "close ${kind} ${gotext.quote(path)}: ${pe.text()}",
+                }
+            };
+            if data.len() > limit {
+                fail fault.Failed {
+                    text: "${kind} exceeds ${limit} byte input limit",
+                }
+            };
+            data
+        },
+    }
+}
+
+priv fn osfiles_iokind_text(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "no such file or directory",
+        .Denied => "permission denied",
+        .Exists => "file exists",
+        .NotDir => "not a directory",
+        .IsDir => "is a directory",
+        .Invalid => "invalid argument",
+        .Other { code } => errno_text(code),
+        .NotEmpty => "directory not empty",
+        .TimedOut => errno_text(std.os.ETIMEDOUT),
+        .BrokenPipe => "broken pipe",
+        .UnexpectedEof => "unexpected end of file",
+        .WouldBlock => errno_text(std.os.EAGAIN),
+    }
+}
+
+/// Go's os.Getwd: env_pwd when it names ".", otherwise the system working directory.
+pub fn getwd(env_pwd: str) -> str needs { std.os.Libc, std.sys.FsSys } fails { fault.Failed } {
+    if env_pwd.len() > 0 && env_pwd.byte(0) == '/' {
+        let dot: Info = try {
+            stat(".")?
+        } catch {
+            PathError { code, .. } => fail fault.Failed { text: "stat .: ${errno_text(code)}" },
+        };
+        let target: Option<Info> = try {
+            Option.Some(stat(env_pwd)?)
+        } catch {
+            PathError { .. } => Option.None,
+        };
+        if target is .Some(d) && same_file(dot, d) {
+            return env_pwd.clone()
+        };
+    };
+    try {
+        std.sys.cwd()?
+    } catch {
+        std.sys.IoError { kind, path: _ } => fail fault.Failed {
+            text: "getwd: ${osfiles_iokind_text(kind)}",
+        },
+    }
+}

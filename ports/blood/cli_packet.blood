@@ -1,0 +1,206 @@
+// The contract, evidence and node-bind commands and their result details.
+namespace cli
+
+priv enum CliPacketLoadResult {
+    Loaded(nodepacket.Decoded)
+    Failed(str)
+}
+
+priv fn cli_packet_load(path: str) -> CliPacketLoadResult needs { std.os.Libc } {
+    let result = try {
+        let data = gofs.read_bounded(path, "packet", nodepacket.MAX_INPUT_BYTES)?
+        let decoded = nodepacket.decode_valid(data)
+        let loaded: CliPacketLoadResult = .Loaded(decoded)
+        loaded
+    } catch {
+        fault.Failed { text } => CliPacketLoadResult.Failed(text),
+    }
+    result
+}
+
+priv fn cli_packet_violation_details(violations: Vec<contract.Violation>) -> Vec<str> {
+    let details: Vec<str> = Vec.with_capacity<str>(violations.len())
+    for violation in violations {
+        details.push("${violation.rule}: ${violation.field}: ${violation.message}")
+    }
+    details
+}
+
+priv fn cli_packet_evidence_status_text(status: evidence.Status) -> str {
+    match status {
+        .Verified => "verified",
+        .Failed => "failed",
+        .Skipped => "skipped",
+    }
+}
+
+priv fn cli_packet_evidence_issues(report: evidence.Report) -> Vec<str> {
+    let issues: Vec<str> = []
+    for result in report.results {
+        if result.status is .Verified {
+            continue
+        }
+        let issue = if result.message == "" {
+            "status: ${cli_packet_evidence_status_text(result.status)}"
+        } else {
+            result.message.clone()
+        }
+        issues.push(
+            "evidence ${gotext.quote(result.evidence_id)} (${gotext.quote(result.path)}): ${issue}",
+        )
+    }
+    issues
+}
+
+/// Validates one packet against the contract.
+priv fn cli_packet_contract_validate(flags: Flags) -> Outcome needs { std.os.Libc } {
+    match cli_packet_load(flags.value("--packet")) {
+        .Failed(text) => command_error(
+            "contract validate",
+            "packet could not be loaded",
+            text,
+            "Provide a readable JSON packet with --packet <file>.",
+        ),
+        .Loaded(decoded) => {
+            if decoded.failed_decode() {
+                return command_error(
+                    "contract validate",
+                    "packet could not be decoded",
+                    "strict packet decoding failed",
+                    "Provide one valid packet-v1 JSON object with --packet <file>.",
+                )
+            }
+            if decoded.violations.len() > 0 {
+                return Outcome {
+                    command: "contract validate",
+                    ok: false,
+                    summary: "packet is invalid (${decoded.violations.len()} violation(s))",
+                    details: cli_packet_violation_details(decoded.violations),
+                    next_action: "Fix the listed packet fields, then run contract validation again.",
+                    code: 1,
+                }
+            }
+            let evaluation = contract.evaluate_packet(decoded.packet)
+            Outcome {
+                command: "contract validate",
+                ok: true,
+                summary: "packet is valid",
+                details: [
+                    "outcome: ${decoded.packet.outcome}",
+                    "default action: ${evaluation.action}",
+                ],
+                next_action: "Run evidence verification before consuming this packet.",
+                code: 0,
+            }
+        },
+    }
+}
+
+/// Verifies every declared evidence span against a repository.
+priv fn cli_packet_evidence_verify(flags: Flags, cwd: str) -> Outcome needs { std.os.Libc } {
+    match cli_packet_load(flags.value("--packet")) {
+        .Failed(text) => command_error(
+            "evidence verify",
+            "packet could not be loaded",
+            text,
+            "Provide a readable JSON packet with --packet <file>.",
+        ),
+        .Loaded(decoded) => {
+            if decoded.failed_decode() {
+                return command_error(
+                    "evidence verify",
+                    "packet could not be decoded",
+                    "strict packet decoding failed",
+                    "Provide one valid packet-v1 JSON object with --packet <file>.",
+                )
+            }
+            if decoded.violations.len() > 0 {
+                return Outcome {
+                    command: "evidence verify",
+                    ok: false,
+                    summary: "packet is invalid",
+                    details: cli_packet_violation_details(decoded.violations),
+                    next_action: "Fix the packet contract, then verify evidence again.",
+                    code: 1,
+                }
+            }
+            let report = try {
+                evidence.verify_packet(
+                    cwd,
+                    flags.value("--repo"),
+                    decoded.packet,
+                    flags.is_set("--relocate"),
+                )?
+            } catch {
+                fault.Failed { text } => return Outcome {
+                    command: "evidence verify",
+                    ok: false,
+                    summary: "repository could not be checked",
+                    details: [text],
+                    next_action: "Provide a readable repository directory with --repo <dir>.",
+                    code: 2,
+                },
+            }
+            let issues = cli_packet_evidence_issues(report)
+            if !report.ok {
+                return Outcome {
+                    command: "evidence verify",
+                    ok: false,
+                    summary: "evidence verification failed (${issues.len()} issue(s))",
+                    details: issues,
+                    next_action: "Refresh or correct the listed evidence, then verify again.",
+                    code: 1,
+                }
+            }
+            Outcome {
+                command: "evidence verify",
+                ok: true,
+                summary: "evidence verified",
+                details: ["verified ${report.verified_count} evidence span(s)"],
+                next_action: "The packet is ready for its declared default action.",
+                code: 0,
+            }
+        },
+    }
+}
+
+/// Computes the canonical packet binding for a strictly decoded packet.
+priv fn cli_packet_node_bind(flags: Flags) -> Outcome needs { std.os.Libc } {
+    match cli_packet_load(flags.value("--packet")) {
+        .Failed(text) => command_error(
+            "node bind",
+            "packet could not be loaded",
+            text,
+            "Provide a readable packet file with --packet <file>.",
+        ),
+        .Loaded(decoded) => {
+            if decoded.failed_decode() {
+                return command_error(
+                    "node bind",
+                    "packet could not be decoded",
+                    "strict packet decoding failed",
+                    "Provide one valid packet-v1 JSON object with --packet <file>.",
+                )
+            }
+            if decoded.violations.len() > 0 {
+                return Outcome {
+                    command: "node bind",
+                    ok: false,
+                    summary: "packet contract failed (${decoded.violations.len()} violation(s))",
+                    details: cli_packet_violation_details(decoded.violations),
+                    next_action: "Fix the packet contract, then run node binding again.",
+                    code: 1,
+                }
+            }
+            let binding = node.canonical_packet_binding(decoded.packet)
+            Outcome {
+                command: "node bind",
+                ok: true,
+                summary: "packet binding computed",
+                details: [binding],
+                next_action: "Use this as packet_binding_sha256 in a node-envelope-v1 document.",
+                code: 0,
+            }
+        },
+    }
+}

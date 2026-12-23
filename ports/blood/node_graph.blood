@@ -1,0 +1,95 @@
+// Envelope limit, identifier, reference and topological-order validation.
+namespace node
+
+/// Checks the node-count, per-array and total reference limits of an envelope.
+pub fn validate_limits(env: Envelope) fails { fault.Failed } {
+    if env.nodes.len() > MAX_NODES {
+        fail fault.Failed { text: "nodes exceeds $MAX_NODES node limit" }
+    }
+    let total: u64 = 0
+    for i in 0..env.nodes.len() {
+        if env.nodes[i].evidence_ids.len() == 0 {
+            fail fault.Failed { text: "nodes[$i].evidence_ids must be a non-empty, non-null array" }
+        }
+        if env.nodes[i].depends_on.len() > MAX_REFERENCES_PER_NODE {
+            fail fault.Failed { text: "nodes[$i].depends_on exceeds $MAX_REFERENCES_PER_NODE reference limit" }
+        }
+        if env.nodes[i].evidence_ids.len() > MAX_REFERENCES_PER_NODE {
+            fail fault.Failed { text: "nodes[$i].evidence_ids exceeds $MAX_REFERENCES_PER_NODE reference limit" }
+        }
+        total += env.nodes[i].depends_on.len() + env.nodes[i].evidence_ids.len()
+        if total > MAX_TOTAL_REFERENCES {
+            fail fault.Failed { text: "envelope exceeds $MAX_TOTAL_REFERENCES total reference limit" }
+        }
+    }
+}
+
+/// Checks that a value is a valid 1-128 byte ASCII identifier.
+pub fn validate_identifier(field: str, value: str) fails { fault.Failed } {
+    if value.len() < 1 || value.len() > 128 {
+        fail fault.Failed { text: "${field} must contain 1-128 ASCII identifier characters" }
+    }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        let alphanumeric = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if !alphanumeric && (i == 0 || (c != '.' && c != '_' && c != '-' && c != ':')) {
+            fail fault.Failed { text: "${field} ${gotext.quote(value)} is not a valid identifier" }
+        }
+    }
+}
+
+/// Checks that every reference is a valid identifier and none repeats.
+pub fn validate_references(field: str, refs: Vec<str>) fails { fault.Failed } {
+    let seen = Set.new<str>()
+    for id in refs {
+        validate_identifier(field, id)?
+        if !seen.insert(id.clone()) {
+            fail fault.Failed { text: "duplicate ${field} reference ${gotext.quote(id)}" }
+        }
+    }
+}
+
+/// Orders node positions by dependency, taking the smallest ready id each time.
+pub fn topological_order(nodes: Vec<Node>) -> Vec<u64> fails { fault.Failed } {
+    let indexes = Map.new<str, u64>()
+    for i in 0..nodes.len() {
+        indexes.insert(nodes[i].node_id.clone(), i)
+    }
+    let degrees = Vec.with_capacity<u64>(nodes.len())
+    let dependents = Vec.with_capacity<Vec<u64>>(nodes.len())
+    let ready = Vec.with_capacity<u64>(nodes.len())
+    for _ in 0..nodes.len() {
+        dependents.push(Vec.new<u64>())
+    }
+    for i in 0..nodes.len() {
+        degrees.push(nodes[i].depends_on.len())
+        if nodes[i].depends_on.len() == 0 {
+            ready.push(i)
+        }
+        for id in nodes[i].depends_on {
+            let parent = indexes.lookup(id) ?? 0
+            dependents[parent].push(i)
+        }
+    }
+    let order = Vec.with_capacity<u64>(nodes.len())
+    while ready.len() != 0 {
+        let best: u64 = 0
+        for j in 1..ready.len() {
+            if std.text.cmp(nodes[ready[j]].node_id, nodes[ready[best]].node_id) is .Less {
+                best = j
+            }
+        }
+        let index = ready.remove(best) ?? 0
+        order.push(index)
+        for child in dependents[index] {
+            degrees[child] -= 1
+            if degrees[child] == 0 {
+                ready.push(child)
+            }
+        }
+    }
+    if order.len() != nodes.len() {
+        fail fault.Failed { text: "node dependency graph contains a cycle" }
+    }
+    order
+}

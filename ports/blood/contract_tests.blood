@@ -1,0 +1,510 @@
+// Checks the contract rules, their ordering, and every testdata fixture.
+namespace contract
+
+priv const CONTRACT_TEST_HEAD: str = "0123456789abcdef0123456789abcdef01234567"
+priv const CONTRACT_TEST_HASH_A: str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const CONTRACT_TEST_HASH_B: str = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+priv fn contract_test_v(rule: str, field: str, message: str) -> Violation {
+    Violation { rule: rule.clone(), field: field.clone(), message: message.clone() }
+}
+
+priv fn contract_test_assert_violations(got: Vec<Violation>, want: Vec<Violation>) {
+    assert got.len() == want.len()
+    if got.len() != want.len() {
+        return
+    }
+    for i in 0..want.len() {
+        assert got[i].rule == want[i].rule
+        assert got[i].field == want[i].field
+        assert got[i].message == want[i].message
+    }
+}
+
+priv fn contract_test_expect_invalid(p: Packet, want: Vec<Violation>) {
+    let evaluation = evaluate_packet(p)
+    assert !evaluation.valid
+    assert evaluation.action == "blocked"
+    assert evaluation.violations.len() == want.len()
+    contract_test_assert_violations(validate_packet(p), want)
+}
+
+priv fn contract_test_evidence() -> Evidence {
+    Evidence {
+        evidence_id: "evidence-001",
+        kind: "source_span",
+        path: "internal/example.go",
+        commit: CONTRACT_TEST_HEAD,
+        line_start: 10,
+        line_end: 14,
+        source: "local_repository",
+        content_hash: CONTRACT_TEST_HASH_A,
+        collected_at: "2026-09-05T12:00:01Z",
+        verifier_status: "verified",
+    }
+}
+
+priv fn contract_test_evidence_with(e: Evidence) -> Option<Vec<Evidence>> {
+    let items: Vec<Evidence> = []
+    items.push(e.clone())
+    Option.Some(items)
+}
+
+priv fn contract_test_verified_evidence() -> Option<Vec<Evidence>> {
+    contract_test_evidence_with(contract_test_evidence())
+}
+
+priv fn contract_test_empty_evidence() -> Option<Vec<Evidence>> {
+    let items: Vec<Evidence> = []
+    Option.Some(items)
+}
+
+priv fn contract_test_empty_degradations() -> Option<Vec<str>> {
+    let items: Vec<str> = []
+    Option.Some(items)
+}
+
+priv fn contract_test_valid_packet() -> Packet {
+    Packet {
+        packet_id: "packet-001",
+        schema_version: "v1",
+        repo_root: "/workspace/example",
+        head_commit: CONTRACT_TEST_HEAD,
+        request_id: "request-001",
+        issued_at: "2026-09-05T12:00:00Z",
+        outcome: "complete",
+        freshness: Freshness { head_commit: CONTRACT_TEST_HEAD, status: "current" },
+        authorization: Authorization { level: "autonomous" },
+        budget: Budget { max_evidence: 10, used_evidence: 1, max_bytes: 100000, used_bytes: 512 },
+        evidence: contract_test_verified_evidence(),
+        degradations: contract_test_empty_degradations(),
+        provenance: Provenance { collector: "ownscout", version: "0" },
+        packet_hash: CONTRACT_TEST_HASH_B,
+    }
+}
+
+test "default action maps every v1 outcome" {
+    let outcomes: Vec<str> = [
+        "complete",
+        "partial",
+        "partial_degraded",
+        "no_match",
+        "stale",
+        "unavailable",
+        "blocked",
+        "needs_more_evidence",
+        "failed_verification",
+        "budget_exhausted",
+    ]
+    let actions: Vec<str> = [
+        "autonomous_proceed",
+        "bounded_more_evidence",
+        "autonomous_proceed",
+        "autonomous_proceed",
+        "bounded_refresh",
+        "blocked",
+        "blocked",
+        "bounded_more_evidence",
+        "quarantine",
+        "human_approval",
+    ]
+    for i in 0..outcomes.len() {
+        assert match default_action(outcomes[i]) {
+            .Some(action) => action == actions[i],
+            .None => false,
+        }
+    }
+    assert default_action("unknown").is_none()
+}
+
+test "valid fixture passes validation and evaluates as autonomous" {
+    let p = contract_test_valid_packet()
+    contract_test_assert_violations(validate_packet(p), [])
+    let evaluation = evaluate_packet(p)
+    assert evaluation.valid
+    assert evaluation.action == "autonomous_proceed"
+    assert evaluation.authorization_level == "autonomous"
+    assert evaluation.violations.len() == 0
+}
+
+test "fixture invalid-missing-required.json" {
+    let p = Packet {
+        outcome: "no_match",
+        budget: Budget { max_evidence: 10, used_evidence: 0, max_bytes: 100000, used_bytes: 0 },
+        evidence: contract_test_empty_evidence(),
+        provenance: Provenance { collector: "ownscout" },
+        packet_hash: "",
+        ..contract_test_valid_packet()
+    }
+    contract_test_expect_invalid(
+        p,
+        [contract_test_v("required_field", "packet_hash", "required field is missing")],
+    )
+}
+
+test "fixture invalid-schema.json" {
+    let p = Packet {
+        schema_version: "v2",
+        outcome: "no_match",
+        budget: Budget { max_evidence: 10, used_evidence: 0, max_bytes: 100000, used_bytes: 0 },
+        evidence: contract_test_empty_evidence(),
+        provenance: Provenance { collector: "ownscout" },
+        packet_hash: "sha256:bbbb",
+        ..contract_test_valid_packet()
+    }
+    contract_test_expect_invalid(
+        p,
+        [contract_test_v("schema_version", "schema_version", "must be v1")],
+    )
+}
+
+test "fixture invalid-outcome.json" {
+    let p = Packet {
+        outcome: "maybe",
+        budget: Budget { max_evidence: 10, used_evidence: 0, max_bytes: 100000, used_bytes: 0 },
+        evidence: contract_test_empty_evidence(),
+        provenance: Provenance { collector: "ownscout" },
+        packet_hash: "sha256:bbbb",
+        ..contract_test_valid_packet()
+    }
+    contract_test_expect_invalid(p, [contract_test_v("outcome", "outcome", "unknown outcome")])
+}
+
+test "fixture invalid-freshness.json" {
+    let p = Packet {
+        outcome: "no_match",
+        freshness: Freshness {
+            head_commit: "fedcba9876543210fedcba9876543210fedcba98",
+            status: "current",
+        },
+        budget: Budget { max_evidence: 10, used_evidence: 0, max_bytes: 100000, used_bytes: 0 },
+        evidence: contract_test_empty_evidence(),
+        provenance: Provenance { collector: "ownscout" },
+        packet_hash: "sha256:bbbb",
+        ..contract_test_valid_packet()
+    }
+    contract_test_expect_invalid(
+        p,
+        [contract_test_v(
+            "freshness",
+            "freshness.head_commit",
+            "freshness head anchor does not match packet head_commit",
+        )],
+    )
+}
+
+test "fixture invalid-budget.json" {
+    let p = Packet {
+        outcome: "no_match",
+        budget: Budget { max_evidence: 1, used_evidence: 2, max_bytes: 100, used_bytes: 101 },
+        evidence: contract_test_empty_evidence(),
+        provenance: Provenance { collector: "ownscout" },
+        packet_hash: "sha256:bbbb",
+        ..contract_test_valid_packet()
+    }
+    contract_test_expect_invalid(
+        p,
+        [
+            contract_test_v("budget", "budget.used_evidence", "used evidence exceeds max_evidence"),
+            contract_test_v("budget", "budget.used_bytes", "used bytes exceeds max_bytes"),
+        ],
+    )
+}
+
+test "fixture invalid-degradations.json" {
+    let degradations: Vec<str> = []
+    degradations.push("index unavailable")
+    let p = Packet {
+        degradations: Option.Some(degradations),
+        provenance: Provenance { collector: "ownscout" },
+        packet_hash: "sha256:bbbb",
+        ..contract_test_valid_packet()
+    }
+    contract_test_expect_invalid(
+        p,
+        [contract_test_v(
+            "degradations",
+            "degradations",
+            "complete packet cannot contain degradations",
+        )],
+    )
+}
+
+test "fixture invalid-unverified-evidence.json" {
+    let evidence = Evidence {
+        content_hash: "sha256:aaaa",
+        verifier_status: "unverified",
+        ..contract_test_evidence()
+    }
+    let p = Packet {
+        evidence: contract_test_evidence_with(evidence),
+        provenance: Provenance { collector: "ownscout" },
+        packet_hash: "sha256:bbbb",
+        ..contract_test_valid_packet()
+    }
+    contract_test_expect_invalid(
+        p,
+        [contract_test_v(
+            "evidence",
+            "evidence[0].verifier_status",
+            "complete packet requires verified evidence",
+        )],
+    )
+}
+
+test "fixture invalid-forbidden-autonomy.json" {
+    let p = Packet {
+        outcome: "blocked",
+        budget: Budget { max_evidence: 10, used_evidence: 0, max_bytes: 100000, used_bytes: 0 },
+        provenance: Provenance { collector: "ownscout" },
+        packet_hash: "sha256:bbbb",
+        ..contract_test_valid_packet()
+    }
+    contract_test_expect_invalid(
+        p,
+        [contract_test_v(
+            "authorization",
+            "authorization.level",
+            "autonomous authorization is forbidden for this outcome",
+        )],
+    )
+}
+
+test "fixture invalid-evidence.json" {
+    let evidence = Evidence {
+        evidence_id: "",
+        line_start: 20,
+        line_end: 10,
+        content_hash: "sha256:aaaa",
+        verifier_status: "not-a-status",
+        ..contract_test_evidence()
+    }
+    let p = Packet {
+        outcome: "partial",
+        authorization: Authorization { level: "bounded" },
+        evidence: contract_test_evidence_with(evidence),
+        provenance: Provenance { collector: "ownscout" },
+        packet_hash: "sha256:bbbb",
+        ..contract_test_valid_packet()
+    }
+    contract_test_expect_invalid(
+        p,
+        [
+            contract_test_v(
+                "malformed_evidence",
+                "evidence[0].evidence_id",
+                "required evidence field is missing",
+            ),
+            contract_test_v(
+                "malformed_evidence",
+                "evidence[0]",
+                "line_end must be greater than or equal to line_start",
+            ),
+            contract_test_v(
+                "malformed_evidence",
+                "evidence[0].verifier_status",
+                "unknown verifier status",
+            ),
+        ],
+    )
+}
+
+test "fixture invalid-empty-freshness.json" {
+    let p = Packet { freshness: Freshness {}, ..contract_test_valid_packet() }
+    contract_test_expect_invalid(
+        p,
+        [
+            contract_test_v("required_field", "freshness", "required field is missing"),
+            contract_test_v(
+                "freshness",
+                "freshness.head_commit",
+                "complete packet requires a freshness head anchor",
+            ),
+            contract_test_v(
+                "freshness",
+                "freshness.status",
+                "complete packet requires current freshness",
+            ),
+        ],
+    )
+}
+
+test "fixture invalid-null-freshness.json" {
+    let p = Packet { freshness: Freshness {}, ..contract_test_valid_packet() }
+    contract_test_expect_invalid(
+        p,
+        [
+            contract_test_v("required_field", "freshness", "required field is missing"),
+            contract_test_v(
+                "freshness",
+                "freshness.head_commit",
+                "complete packet requires a freshness head anchor",
+            ),
+            contract_test_v(
+                "freshness",
+                "freshness.status",
+                "complete packet requires current freshness",
+            ),
+        ],
+    )
+}
+
+test "fixture invalid-empty-budget.json" {
+    let p = Packet { budget: Budget {}, ..contract_test_valid_packet() }
+    contract_test_expect_invalid(
+        p,
+        [
+            contract_test_v("required_field", "budget", "required field is missing"),
+            contract_test_v("budget", "budget", "budget must contain counters"),
+        ],
+    )
+}
+
+test "fixture invalid-null-budget.json" {
+    let p = Packet { budget: Budget {}, ..contract_test_valid_packet() }
+    contract_test_expect_invalid(
+        p,
+        [
+            contract_test_v("required_field", "budget", "required field is missing"),
+            contract_test_v("budget", "budget", "budget must contain counters"),
+        ],
+    )
+}
+
+test "fixture invalid-null-degradations.json" {
+    let p = Packet { degradations: Option.None, ..contract_test_valid_packet() }
+    contract_test_expect_invalid(
+        p,
+        [contract_test_v("required_field", "degradations", "required field is missing")],
+    )
+}
+
+test "fixture invalid-null-evidence.json" {
+    let p = Packet { evidence: Option.None, ..contract_test_valid_packet() }
+    contract_test_expect_invalid(
+        p,
+        [
+            contract_test_v("required_field", "evidence", "required field is missing"),
+            contract_test_v(
+                "evidence",
+                "evidence",
+                "complete packet requires at least one evidence entry",
+            ),
+        ],
+    )
+}
+
+test "complete packet requires current freshness" {
+    let p = Packet {
+        freshness: Freshness { head_commit: CONTRACT_TEST_HEAD, status: "stale" },
+        ..contract_test_valid_packet()
+    }
+    contract_test_expect_invalid(
+        p,
+        [contract_test_v(
+            "freshness",
+            "freshness.status",
+            "complete packet requires current freshness",
+        )],
+    )
+}
+
+test "complete packet requires evidence" {
+    let p = Packet { evidence: contract_test_empty_evidence(), ..contract_test_valid_packet() }
+    contract_test_expect_invalid(
+        p,
+        [contract_test_v(
+            "evidence",
+            "evidence",
+            "complete packet requires at least one evidence entry",
+        )],
+    )
+}
+
+test "budget counter cannot be negative" {
+    let p = Packet {
+        budget: Budget {
+            max_evidence: 10,
+            used_evidence: -1,
+            max_bytes: 100000,
+            used_bytes: 512,
+        },
+        ..contract_test_valid_packet()
+    }
+    contract_test_expect_invalid(
+        p,
+        [contract_test_v(
+            "budget",
+            "budget.used_evidence",
+            "budget counter cannot be negative",
+        )],
+    )
+}
+
+test "autonomous authorization is forbidden for unsafe outcomes" {
+    let outcomes: Vec<str> = [
+        "failed_verification",
+        "blocked",
+        "unavailable",
+        "budget_exhausted",
+    ]
+    for outcome in outcomes {
+        let p = Packet { outcome: outcome.clone(), ..contract_test_valid_packet() }
+        contract_test_expect_invalid(
+            p,
+            [contract_test_v(
+                "authorization",
+                "authorization.level",
+                "autonomous authorization is forbidden for this outcome",
+            )],
+        )
+    }
+}
+
+test "evaluate packet trims authorization and blocks unknown outcomes" {
+    let p = Packet {
+        outcome: "unknown",
+        authorization: Authorization { level: "  autonomous  " },
+        ..contract_test_valid_packet()
+    }
+    let evaluation = evaluate_packet(p)
+    assert !evaluation.valid
+    assert evaluation.action == "blocked"
+    assert evaluation.authorization_level == "autonomous"
+    contract_test_assert_violations(
+        evaluation.violations,
+        [contract_test_v("outcome", "outcome", "unknown outcome")],
+    )
+
+    let blank = Packet {
+        authorization: Authorization { level: " \t " },
+        ..contract_test_valid_packet()
+    }
+    let blank_evaluation = evaluate_packet(blank)
+    assert !blank_evaluation.valid
+    assert blank_evaluation.authorization_level == "unknown"
+}
+
+test "autonomous authorization spelling variants are forbidden" {
+    let levels: Vec<str> = [
+        "autonomous",
+        " AUTONOMOUS ",
+        "Autonomous_Proceed",
+        "autonomous-proceed",
+    ]
+    for level in levels {
+        let p = Packet {
+            outcome: "blocked",
+            authorization: Authorization { level: level.clone() },
+            ..contract_test_valid_packet()
+        }
+        contract_test_expect_invalid(
+            p,
+            [contract_test_v(
+                "authorization",
+                "authorization.level",
+                "autonomous authorization is forbidden for this outcome",
+            )],
+        )
+    }
+}

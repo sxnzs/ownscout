@@ -1,0 +1,49 @@
+// JSON encoding and the canonical record hash for ledger records.
+namespace ledger
+
+/// Encodes `r` the way Go's encoding/json marshals a Record, without a newline.
+pub fn encode_record(r: Record) -> str {
+    ledger_encode_with_hash(r, r.record_hash)
+}
+
+/// Returns the SHA-256 hex digest of `r` with an empty record_hash.
+pub fn hash_record(r: Record) -> str {
+    let encoded = ledger_encode_with_hash(r, "")
+    let bytes = std.bytes.of_str(encoded)
+    std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+}
+
+priv fn ledger_encode_with_hash(r: Record, hash: str) -> str {
+    let out = "{\"schema_version\":"
+    gojson.push_string(mut out, r.schema_version)
+    out.push(",\"seq\":")
+    std.text.push_u64(mut out, r.seq)
+    out.push(",\"prev_record_hash\":")
+    gojson.push_string(mut out, r.prev_record_hash)
+    out.push(",\"record_hash\":")
+    gojson.push_string(mut out, hash)
+    out.push(",\"envelope_sha256\":")
+    gojson.push_string(mut out, r.envelope_sha256)
+    out.push(",\"packet_binding_sha256\":")
+    gojson.push_string(mut out, r.packet_binding_sha256)
+    out.push(",\"ownscout_version\":")
+    gojson.push_string(mut out, r.ownscout_version)
+    out.push(",\"node_results\":[")
+    for i in 0..r.node_results.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        let result = r.node_results[i]
+        out.push("{\"node_id\":")
+        gojson.push_string(mut out, result.node_id)
+        out.push(",\"status\":")
+        gojson.push_string(mut out, result.status)
+        if !result.reason.is_empty() {
+            out.push(",\"reason\":")
+            gojson.push_string(mut out, result.reason)
+        }
+        out.push("}")
+    }
+    out.push("]}")
+    out
+}

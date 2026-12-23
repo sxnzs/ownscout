@@ -1,0 +1,415 @@
+// Tests for opening, appending to, and closing the ledger store.
+namespace ledger
+
+priv fn ledger_store_test_repeat(text: str, count: u64) -> str {
+    let out = ""
+    for _ in 0..count {
+        out.push(text)
+    }
+    out
+}
+
+priv fn ledger_store_test_hash(pair: str) -> str {
+    ledger_store_test_repeat(pair, 32)
+}
+
+priv fn ledger_store_test_contains_ci(text: str, want: str) -> bool {
+    std.text.lower(text).contains(std.text.lower(want))
+}
+
+priv fn ledger_store_test_open_error(cwd: str, path: str, repo: str) -> str needs { std.os.Libc } {
+    try {
+        let s = open(cwd, path, repo)?
+        close(move s)?
+        "no error"
+    } catch {
+        Fault.Full => "ledger exceeds 1048576 bytes",
+        Fault.Invalid(text) => text.clone(),
+        Fault.Io(text) => text.clone(),
+    }
+}
+
+priv fn ledger_store_test_append_error(
+    mut s: Store,
+    envelope: str,
+    binding: str,
+    version: str,
+    results: Vec<NodeResult>,
+) -> str needs { std.os.Libc } {
+    try {
+        let _ = append(mut s, envelope, binding, version, results)?
+        "no error"
+    } catch {
+        Fault.Full => "ledger exceeds 1048576 bytes",
+        Fault.Invalid(text) => text.clone(),
+        Fault.Io(text) => text.clone(),
+    }
+}
+
+priv fn ledger_store_test_close(move s: Store) -> str needs { std.os.Libc } {
+    try {
+        close(move s)?
+        ""
+    } catch {
+        Fault.Full => "ledger exceeds 1048576 bytes",
+        Fault.Invalid(text) => text.clone(),
+        Fault.Io(text) => text.clone(),
+    }
+}
+
+priv fn ledger_store_test_close_quiet(move s: Store) needs { std.os.Libc } {
+    let _ = ledger_store_test_close(move s)
+}
+
+priv fn ledger_store_test_chmod_dir(path: str, mode: u32) needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.open(path, std.os.O_RDONLY | std.os.O_CLOEXEC, 0u32)?
+    defer std.os.close_quiet(move fd)
+    let raw = std.os.BorrowedFd.raw_fd(fd.borrow())
+    std.os.fchmod(raw, mode)?
+}
+
+priv fn ledger_store_test_create_two(
+    cwd: str,
+    path: str,
+    root: str,
+) -> (Record, Record) needs { std.os.Libc } fails { Fault } {
+    let s = open(cwd, path, root)?
+    defer ledger_store_test_close_quiet(move s)
+    let first = append(
+        mut s,
+        ledger_store_test_hash("31"),
+        ledger_store_test_hash("32"),
+        "0.1.0",
+        [NodeResult { node_id: "build", status: "evidence_current" }],
+    )?
+    let second = append(
+        mut s,
+        ledger_store_test_hash("33"),
+        ledger_store_test_hash("34"),
+        "0.1.0",
+        [NodeResult { node_id: "deploy:prod", status: "blocked", reason: "approval" }],
+    )?
+    (first, second)
+}
+
+priv fn ledger_store_test_append_one(
+    cwd: str,
+    path: str,
+    root: str,
+    results: Vec<NodeResult>,
+) -> Record needs { std.os.Libc } fails { Fault } {
+    let s = open(cwd, path, root)?
+    defer ledger_store_test_close_quiet(move s)
+    append(
+        mut s,
+        ledger_store_test_hash("31"),
+        ledger_store_test_hash("32"),
+        "v",
+        results,
+    )?
+}
+
+priv fn ledger_store_test_fill_ceiling(cwd: str, path: str, root: str) -> str needs { std.os.Libc } fails { Fault } {
+    let s = open(cwd, path, root)?
+    defer ledger_store_test_close_quiet(move s)
+    let results: Vec<NodeResult> = [NodeResult {
+        node_id: "node",
+        status: "failed",
+        reason: ledger_store_test_repeat("x", 63000),
+    }]
+    loop {
+        try {
+            let _ = append(
+                mut s,
+                ledger_store_test_hash("31"),
+                ledger_store_test_hash("32"),
+                "v",
+                results,
+            )?
+        } catch {
+            Fault.Full => return "full",
+            Fault.Invalid(_) => return "invalid",
+            Fault.Io(_) => return "io",
+        }
+    }
+}
+
+test "ledger store close releases the lock and reports success" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("ledger-store-close")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let cwd = temp.path()
+        let root = temp.join("repo")?
+        std.sys.Fs.create_dir(root)?
+        let ledger_path = temp.join("ledger.jsonl")?
+        let s = open(cwd, ledger_path, root)?
+        assert ledger_store_test_close(move s) == ""
+        let reopened = open(cwd, ledger_path, root)?
+        assert ledger_store_test_close(move reopened) == ""
+    }
+}
+
+test "ledger store creates a 0600 ledger and chains appends" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("ledger-store-chain")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let cwd = temp.path()
+        let root = temp.join("repo")?
+        std.sys.Fs.create_dir(root)?
+        let ledger_path = temp.join("ledger.jsonl")?
+
+        let (first, second) = ledger_store_test_create_two(cwd, ledger_path, root)?
+        let info = gofs.stat(ledger_path)?
+        assert (info.mode & 0o777) == 0o600
+        assert first.seq == 1
+        assert first.prev_record_hash == ZERO_HASH
+        assert second.seq == 2
+        assert second.prev_record_hash == first.record_hash
+        assert first.record_hash == "e096743868ec1b862bb8b731d1072972a70ea7fba01fd2e42515c497360041fd"
+        assert second.record_hash == "96d6d93c038107de4f8623774ac603c9a59e08d849ac2823e66b8a788a1e822f"
+        assert first.record_hash == hash_record(first)
+        assert second.record_hash == hash_record(second)
+
+        let data = std.sys.Fs.read_text(ledger_path)?
+        let newlines: u64 = 0
+        for i in 0..data.len() {
+            if data.byte(i) == '\n' {
+                newlines += 1
+            }
+        }
+        assert newlines == 2
+        assert data.ends_with("\n")
+
+        let reopened = open(cwd, ledger_path, root)?
+        assert ledger_store_test_close(move reopened) == ""
+    }
+}
+
+test "ledger store copies caller node results before encoding" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("ledger-store-copy")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let cwd = temp.path()
+        let root = temp.join("repo")?
+        std.sys.Fs.create_dir(root)?
+        let ledger_path = temp.join("ledger.jsonl")?
+        let results: Vec<NodeResult> = [NodeResult { node_id: "a", status: "failed", reason: "before" }]
+        let record = ledger_store_test_append_one(cwd, ledger_path, root, results)?
+        results[0].node_id = "changed"
+        results[0].reason = "changed"
+        assert record.node_results[0].node_id == "a"
+        assert record.node_results[0].reason == "before"
+    }
+}
+
+test "ledger store append rejects invalid inputs with reference messages" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("ledger-store-invalid")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let cwd = temp.path()
+        let root = temp.join("repo")?
+        std.sys.Fs.create_dir(root)?
+        for case_index in 0..8 {
+            let ledger_path = temp.join("ledger-${case_index}.jsonl")?
+            let s = open(cwd, ledger_path, root)?
+            let a = ledger_store_test_hash("31")
+            let b = ledger_store_test_hash("32")
+            let v = "v"
+            let results: Vec<NodeResult> = [NodeResult { node_id: "node", status: "evidence_current" }]
+            let want = ""
+            if case_index == 0 {
+                a = ledger_store_test_repeat("A", 64)
+                want = "envelope_sha256"
+            } else if case_index == 1 {
+                b = ledger_store_test_repeat("g", 64)
+                want = "packet_binding_sha256"
+            } else if case_index == 2 {
+                v = ""
+                want = "ownscout_version"
+            } else if case_index == 3 {
+                results.clear()
+                want = "node_results"
+            } else if case_index == 4 {
+                results.clear()
+                want = "node_results"
+            } else if case_index == 5 {
+                results[0].status = "pending"
+                want = "status"
+            } else if case_index == 6 {
+                results[0].node_id = ".bad"
+                want = "node_id"
+            } else {
+                results.push(results[0].clone())
+                want = "duplicate"
+            }
+            let got = ledger_store_test_append_error(mut s, a, b, v, results)
+            assert ledger_store_test_close(move s) == ""
+            assert ledger_store_test_contains_ci(got, want)
+        }
+    }
+}
+
+test "ledger store rejects an oversized ledger and record" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("ledger-store-oversize")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let cwd = temp.path()
+        let root = temp.join("repo")?
+        std.sys.Fs.create_dir(root)?
+
+        let big_path = temp.join("big.jsonl")?
+        std.sys.write_text(big_path, ledger_store_test_repeat("x", MAX_LEDGER_SIZE + 1))?
+        let big_fault = try {
+            let s = open(cwd, big_path, root)?
+            close(move s)?
+            "no error"
+        } catch {
+            Fault.Full => "full",
+            Fault.Invalid(_) => "invalid",
+            Fault.Io(_) => "io",
+        }
+        assert big_fault == "full"
+
+        let record_path = temp.join("record.jsonl")?
+        let s = open(cwd, record_path, root)?
+        let results: Vec<NodeResult> = [NodeResult {
+            node_id: "node",
+            status: "failed",
+            reason: ledger_store_test_repeat("x", MAX_RECORD_SIZE),
+        }]
+        let got = ledger_store_test_append_error(
+            mut s,
+            ledger_store_test_hash("31"),
+            ledger_store_test_hash("32"),
+            "v",
+            results,
+        )
+        assert ledger_store_test_close(move s) == ""
+        assert got == "record exceeds 65536 bytes"
+    }
+}
+
+test "ledger store append enforces the ledger ceiling including its newline" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("ledger-store-ceiling")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let cwd = temp.path()
+        let root = temp.join("repo")?
+        std.sys.Fs.create_dir(root)?
+        let ledger_path = temp.join("ledger.jsonl")?
+        let kind = ledger_store_test_fill_ceiling(cwd, ledger_path, root)?
+        assert kind == "full"
+        let info = gofs.stat(ledger_path)?
+        assert info.size <= MAX_LEDGER_SIZE.to_i64()
+        let reopened = open(cwd, ledger_path, root)?
+        assert ledger_store_test_close(move reopened) == ""
+    }
+}
+
+test "ledger store open rejects inside-repository paths and symlinks" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("ledger-store-safety")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let cwd = temp.path()
+
+        let repo = temp.join("repo")?
+        std.sys.Fs.create_dir(repo)?
+        let inside = temp.join("repo/ledger")?
+        let got_inside = ledger_store_test_open_error(cwd, inside, repo)
+        assert got_inside ==
+            "ledger path \"${inside}\" is inside repository \"${repo}\""
+
+        let root = temp.join("root")?
+        std.sys.Fs.create_dir(root)?
+        let dir = temp.join("dir")?
+        std.sys.Fs.create_dir(dir)?
+        let target = temp.join("dir/target")?
+        std.sys.write_text(target, "")?
+        let link = temp.join("link")?
+        std.os.symlink(target, link)?
+        let got_symlink = ledger_store_test_open_error(cwd, link, root)
+        assert got_symlink ==
+            "ledger path \"${link}\" has symlink ancestor \"${link}\""
+
+        let link_dir = temp.join("link-dir")?
+        std.os.symlink(dir, link_dir)?
+        let through = "${link_dir}/ledger"
+        let got_ancestor = ledger_store_test_open_error(cwd, through, root)
+        assert got_ancestor ==
+            "ledger path \"${through}\" has symlink ancestor \"${link_dir}\""
+    }
+}
+
+test "ledger store open reports reference errors for awkward states" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("ledger-store-awkward")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let cwd = temp.path()
+        let root = temp.join("repo")?
+        std.sys.Fs.create_dir(root)?
+
+        let directory = temp.join("directory")?
+        std.sys.Fs.create_dir(directory)?
+        let got_directory = ledger_store_test_open_error(cwd, directory, root)
+        assert got_directory ==
+            "open ledger \"${directory}\": open ${directory}: is a directory"
+
+        let base = temp.join("base")?
+        std.sys.write_text(base, "x")?
+        let hard = temp.join("hard")?
+        std.os.link(base, hard)?
+        let got_hard = ledger_store_test_open_error(cwd, hard, root)
+        assert got_hard == "ledger \"${hard}\" must have link count 1"
+
+        let missing_parent = temp.join("missing")?
+        let missing = "${missing_parent}/ledger"
+        let got_missing = ledger_store_test_open_error(cwd, missing, root)
+        assert got_missing ==
+            "resolve ledger path \"${missing}\": lstat ${missing_parent}: no such file or directory"
+
+        let restricted = temp.join("restricted")?
+        std.sys.Fs.create_dir(restricted)?
+        ledger_store_test_chmod_dir(restricted, 0o500)?
+        let blocked = "${restricted}/ledger"
+        let euid = std.os.current_euid()
+        let got_blocked = ledger_store_test_open_error(cwd, blocked, root)
+        ledger_store_test_chmod_dir(restricted, 0o700)?
+        if euid is .Some(uid) && uid != 0 {
+            assert got_blocked ==
+                "open ledger \"${blocked}\": open ${blocked}: permission denied"
+        }
+
+        let invalid_path = temp.join("invalid.jsonl")?
+        std.sys.write_text(invalid_path, "not a ledger\n")?
+        let invalid_fault = try {
+            let s = open(cwd, invalid_path, root)?
+            close(move s)?
+            "no error"
+        } catch {
+            Fault.Full => "full",
+            Fault.Invalid(text) => "invalid: ${text}",
+            Fault.Io(text) => "io: ${text}",
+        }
+        assert invalid_fault ==
+            "invalid: validate ledger \"${invalid_path}\": line 1: malformed JSON: invalid character 'o' in literal null (expecting 'u')"
+    }
+}
+
+test "ledger store open fails while another handle holds the lock" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("ledger-store-lock")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let cwd = temp.path()
+        let root = temp.join("repo")?
+        std.sys.Fs.create_dir(root)?
+        let ledger_path = temp.join("ledger.jsonl")?
+        let held = open(cwd, ledger_path, root)?
+        let got = ledger_store_test_open_error(cwd, ledger_path, root)
+        assert got == "lock ledger \"${ledger_path}\": resource temporarily unavailable"
+        let got_again = ledger_store_test_open_error(cwd, ledger_path, root)
+        assert got_again == "lock ledger \"${ledger_path}\": resource temporarily unavailable"
+        assert ledger_store_test_close(move held) == ""
+        let reopened = open(cwd, ledger_path, root)?
+        assert ledger_store_test_close(move reopened) == ""
+    }
+}

@@ -1,0 +1,122 @@
+// Tests for evidence path validation and regular-file reads.
+namespace evidence
+
+priv fn evidence_path_safe_error(root: str, raw_path: str) -> str needs { std.os.Libc } {
+    try {
+        let _ = safe_evidence_path(root, raw_path)?
+        "no error"
+    } catch {
+        fault.Failed { text } => text.clone(),
+    }
+}
+
+priv fn evidence_path_read_error(path: str) -> str needs { std.os.Libc } {
+    try {
+        let _ = read_regular_file(path)?
+        "no error"
+    } catch {
+        fault.Failed { text } => text.clone(),
+    }
+}
+
+test "safe evidence path accepts cleaned repository relative paths" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("evidence-safe-path")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let dir = temp.join("sub")?
+        std.sys.Fs.create_dir(dir)?
+        let notes = temp.join("sub/notes.txt")?
+        std.sys.write_text(notes, "alpha\n")?
+
+        assert safe_evidence_path(root, "sub/notes.txt")? == notes
+        assert safe_evidence_path(root, "./sub//notes.txt")? == notes
+        assert safe_evidence_path(root, "sub/./notes.txt")? == notes
+    }
+}
+
+test "safe evidence path rejects empty absolute and parent paths" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("evidence-safe-bad")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+
+        assert evidence_path_safe_error(root, "") == "evidence path is empty"
+        assert evidence_path_safe_error(root, "/etc/hosts") ==
+            "evidence path \"/etc/hosts\" must be repository-relative"
+        assert evidence_path_safe_error(root, "../outside.txt") ==
+            "evidence path \"../outside.txt\" contains a parent component"
+        assert evidence_path_safe_error(root, "a/../b") ==
+            "evidence path \"a/../b\" contains a parent component"
+    }
+}
+
+test "safe evidence path rejects symlinks and missing components" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("evidence-safe-link")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let missing = temp.join("missing.txt")?
+        assert evidence_path_safe_error(root, "missing.txt") ==
+            "cannot access evidence path \"missing.txt\": lstat ${missing}: no such file or directory"
+
+        let dir = temp.join("dir")?
+        std.sys.Fs.create_dir(dir)?
+        let file = temp.join("dir/file.txt")?
+        std.sys.write_text(file, "x")?
+        let link = temp.join("link")?
+        std.os.symlink("dir", link)?
+        assert evidence_path_safe_error(root, "link") ==
+            "evidence path \"link\" contains a symlink"
+        assert evidence_path_safe_error(root, "link/file.txt") ==
+            "evidence path \"link/file.txt\" contains a symlink"
+
+        let plain = temp.join("plain")?
+        std.sys.write_text(plain, "x")?
+        assert evidence_path_safe_error(root, "plain/child") ==
+            "cannot access evidence path \"plain/child\": lstat ${plain}/child: not a directory"
+    }
+}
+
+test "read regular file returns bytes without a size limit" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("evidence-read-file")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = temp.join("payload")?
+        std.sys.write_text(path, "alpha\r\nbeta\n")?
+        let data = read_regular_file(path)?
+        assert std.text.from_utf8(data)? == "alpha\r\nbeta\n"
+
+        let empty = temp.join("empty")?
+        std.sys.write_text(empty, "")?
+        let empty_data = read_regular_file(empty)?
+        assert empty_data.len() == 0
+
+        let big = temp.join("big")?
+        let content = std.text.repeat("0123456789abcdef", 4096)
+        std.sys.write_text(big, content)?
+        let big_data = read_regular_file(big)?
+        assert big_data.len() == 65536
+        assert std.text.from_utf8(big_data)? == content
+    }
+}
+
+test "read regular file reports missing and non-regular paths" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("evidence-read-bad")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let missing = temp.join("missing")?
+        assert evidence_path_read_error(missing) ==
+            "cannot read evidence file \"${missing}\": lstat ${missing}: no such file or directory"
+        assert evidence_path_read_error(root) ==
+            "evidence path \"${root}\" is not a regular file"
+
+        let target = temp.join("target")?
+        std.sys.write_text(target, "x")?
+        let link = temp.join("link")?
+        std.os.symlink("target", link)?
+        assert evidence_path_read_error(link) ==
+            "evidence path \"${link}\" is not a regular file"
+    }
+}

@@ -1,0 +1,127 @@
+// Line counting, line range hashing and content-hash normalization for evidence verification.
+namespace evidence
+
+/// Counts normalized lines in `data` without copying it.
+pub fn count_lines(data: [u8]) -> u64 {
+    let length = data.len()
+    if length == 0 {
+        return 0
+    }
+    let count = std.bytes.count_byte(data, '\n')
+    if data[length - 1] != '\n' {
+        count + 1
+    } else {
+        count
+    }
+}
+
+/// Hashes lines `line_start`..`line_end` (1-based, inclusive) after normalizing line endings.
+pub fn hash_selected_lines(data: [u8], line_start: u64, line_end: u64) -> str {
+    let hasher = std.crypto.Sha256.new()
+    let first_line_non_empty = false
+    let line_no: u64 = 1
+    let offset: u64 = 0
+    while line_no <= line_end && offset < data.len() {
+        let index = std.bytes.find_byte(data, offset, data.len(), '\n')
+        let end = if index < data.len() {
+            if index > offset && data[index - 1] == '\r' {
+                index - 1
+            } else {
+                index
+            }
+        } else {
+            data.len()
+        }
+        if line_no >= line_start {
+            if line_no > line_start {
+                hasher.update(b"\n")
+            }
+            hasher.update(data[offset..end])
+            if line_no == line_start {
+                first_line_non_empty = end > offset
+            }
+        }
+        if index == data.len() {
+            break
+        }
+        offset = index + 1
+        line_no += 1
+    }
+    if line_end > line_start || first_line_non_empty {
+        hasher.update(b"\n")
+    }
+    std.enc.hex_32(hasher.finish())
+}
+
+/// Normalizes a content hash: optional `sha256:` prefix, 64 hex digits, lowercase.
+pub fn expected_hash(value: str) -> str fails { fault.Failed } {
+    let offset: u64 = if value.starts_with("sha256:") { 7 } else { 0 }
+    if value.len() - offset != 64 {
+        fail fault.Failed { text: "invalid SHA-256 content hash ${gotext.quote(value)}" }
+    }
+    let out = ""
+    for i in 0..64 {
+        let byte = value.byte(offset + i)
+        if !lines_hex_byte(byte) {
+            fail fault.Failed { text: "invalid SHA-256 content hash ${gotext.quote(value)}" }
+        }
+        let lower: u8 = std.text.ascii_lower(byte)
+        out.push_scalar(lower.to_u32())
+    }
+    out
+}
+
+/// Returns the byte offset where each line starts; empty input has no lines.
+pub fn line_starts(data: [u8]) -> Vec<u64> {
+    let starts: Vec<u64> = []
+    let offset: u64 = 0
+    while offset < data.len() {
+        starts.push(offset)
+        let index = std.bytes.find_byte(data, offset, data.len(), '\n')
+        if index == data.len() {
+            break
+        }
+        offset = index + 1
+    }
+    starts
+}
+
+/// Returns the offset just past the content of 1-based `line`, excluding its terminator.
+pub fn content_end(data: [u8], starts: Vec<u64>, line: u64) -> u64 {
+    let begin = starts[line - 1]
+    let end = if line < starts.len() { starts[line] } else { data.len() }
+    if end > begin && data[end - 1] == '\n' {
+        let stripped = end - 1
+        if stripped > begin && data[stripped - 1] == '\r' {
+            stripped - 1
+        } else {
+            stripped
+        }
+    } else {
+        end
+    }
+}
+
+/// Hashes lines `line_start`..`line_end` (1-based, inclusive) using precomputed starts.
+pub fn window_hash(data: [u8], starts: Vec<u64>, line_start: u64, line_end: u64) -> str {
+    let hasher = std.crypto.Sha256.new()
+    let line = line_start
+    while line <= line_end {
+        if line > line_start {
+            hasher.update(b"\n")
+        }
+        let begin = starts[line - 1]
+        let end = content_end(data, starts, line)
+        hasher.update(data[begin..end])
+        line += 1
+    }
+    let first_begin = starts[line_start - 1]
+    if line_end > line_start || content_end(data, starts, line_start) > first_begin {
+        hasher.update(b"\n")
+    }
+    std.enc.hex_32(hasher.finish())
+}
+
+priv fn lines_hex_byte(byte: u8) -> bool {
+    (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f') || (byte >= 'A' && byte <= 'F')
+}

@@ -1,0 +1,153 @@
+// Packet binding, envelope validation and graph evaluation.
+namespace node
+
+priv const NODE_EVALUATE_SCHEMA_VERSION: str = "node-envelope-v1"
+priv const NODE_EVALUATE_VERIFIER_CURRENT: str = "evidence.current"
+
+/// SHA-256 of the packet JSON with an empty packet_hash.
+pub fn canonical_packet_binding(p: contract.Packet) -> str {
+    let cleared = p.clone()
+    cleared.packet_hash = ""
+    let data = contract.packet_json(cleared)
+    let bytes = std.bytes.of_str(data)
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+/// Validates the envelope against the packet and returns its graph order.
+pub fn validate_envelope(env: Envelope, p: contract.Packet, binding: str) -> Vec<u64> fails { fault.Failed } {
+    validate_limits(env)?
+    if env.schema_version != NODE_EVALUATE_SCHEMA_VERSION {
+        fail fault.Failed { text: "schema_version must equal \"node-envelope-v1\"" }
+    }
+    if env.nodes.len() == 0 {
+        fail fault.Failed { text: "nodes must contain at least one node" }
+    }
+    validate_identifier("envelope_id", env.envelope_id)?
+    validate_identifier("packet_id", env.packet_id)?
+    if env.packet_id != p.packet_id {
+        fail fault.Failed { text: "packet_id does not match packet" }
+    }
+    let computed = canonical_packet_binding(p)
+    if binding != computed {
+        fail fault.Failed { text: "binding does not match computed packet binding" }
+    }
+    if env.packet_binding_sha256 != computed {
+        fail fault.Failed { text: "packet_binding_sha256 does not match computed packet binding" }
+    }
+
+    let evidence_ids = Set.new<str>()
+    if p.evidence is .Some(items) {
+        for item in items {
+            validate_identifier("packet evidence_id", item.evidence_id)?
+            if !evidence_ids.insert(item.evidence_id.clone()) {
+                fail fault.Failed { text: "duplicate packet evidence_id ${gotext.quote(item.evidence_id)}" }
+            }
+        }
+    }
+
+    let indexes = Map.new<str, u64>()
+    for i in 0..env.nodes.len() {
+        let n = env.nodes[i]
+        validate_identifier("node_id", n.node_id)?
+        if indexes.contains(n.node_id) {
+            fail fault.Failed { text: "duplicate node_id ${gotext.quote(n.node_id)}" }
+        }
+        indexes.insert(n.node_id.clone(), i)
+        if n.verifier != NODE_EVALUATE_VERIFIER_CURRENT {
+            fail fault.Failed { text: "node ${gotext.quote(n.node_id)}: verifier must equal \"evidence.current\"" }
+        }
+        validate_node_references(n.node_id, "depends_on", n.depends_on)?
+        validate_node_references(n.node_id, "evidence_ids", n.evidence_ids)?
+        for id in n.evidence_ids {
+            if !evidence_ids.contains(id) {
+                fail fault.Failed { text: "node ${gotext.quote(n.node_id)}: evidence ${gotext.quote(id)} is not present in packet" }
+            }
+        }
+    }
+    for n in env.nodes {
+        for id in n.depends_on {
+            if id == n.node_id {
+                fail fault.Failed { text: "node ${gotext.quote(n.node_id)}: self-dependency" }
+            }
+            if !indexes.contains(id) {
+                fail fault.Failed { text: "node ${gotext.quote(n.node_id)}: missing dependency ${gotext.quote(id)}" }
+            }
+        }
+    }
+    topological_order(env.nodes)?
+}
+
+/// Evaluates the graph in graph order; invalid envelopes yield no results.
+pub fn evaluate_envelope(
+    env: Envelope,
+    p: contract.Packet,
+    binding: str,
+    report: evidence.Report,
+) -> Evaluation {
+    let order = try {
+        validate_envelope(env, p, binding)?
+    } catch {
+        fault.Failed { .. } => return Evaluation { ok: false, results: [] }
+    }
+
+    let current = Map.new<str, bool>()
+    for result in report.results {
+        let verified = result.status is .Verified
+        let previous = current.lookup(result.evidence_id) ?? true
+        current.insert(result.evidence_id.clone(), verified && previous)
+    }
+
+    let evaluation = Evaluation { ok: true, results: Vec.with_capacity<NodeVerdict>(order.len()) }
+    let statuses = Map.new<str, Status>()
+    for index in order {
+        let n = env.nodes[index]
+        let verdict = NodeVerdict {
+            node_id: n.node_id.clone(),
+            status: Status.EvidenceCurrent,
+        }
+        for dependency in n.depends_on {
+            let dep_ok = match statuses.lookup(dependency) {
+                .Some(state) => state is .EvidenceCurrent,
+                .None => false,
+            }
+            if !dep_ok {
+                verdict.status = .Blocked
+                verdict.reason = "dependency ${gotext.quote(dependency)} is not evidence_current"
+                break
+            }
+        }
+        if verdict.status is .EvidenceCurrent {
+            for id in n.evidence_ids {
+                let verified = current.lookup(id) ?? false
+                if !verified {
+                    verdict.status = .Failed
+                    verdict.reason = "evidence ${gotext.quote(id)} is missing or not verified"
+                    break
+                }
+            }
+        }
+        statuses.insert(n.node_id.clone(), verdict.status)
+        if !(verdict.status is .EvidenceCurrent) {
+            evaluation.ok = false
+        }
+        evaluation.results.push(verdict)
+    }
+    evaluation
+}
+
+/// The wire spelling of a node status.
+pub fn Status.text(s: Status) -> str {
+    match s {
+        .EvidenceCurrent => "evidence_current",
+        .Failed => "failed",
+        .Blocked => "blocked",
+    }
+}
+
+priv fn validate_node_references(node_id: str, field: str, refs: Vec<str>) fails { fault.Failed } {
+    try {
+        validate_references(field, refs)?
+    } catch {
+        fault.Failed { text } => fail fault.Failed { text: "node ${gotext.quote(node_id)}: $text" }
+    }
+}

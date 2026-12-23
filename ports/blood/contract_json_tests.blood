@@ -1,0 +1,95 @@
+// Tests for Go-compatible JSON encoding of a packet-v1 document.
+namespace contract
+
+test "packet json renders every field in order with escapes" {
+    let items: Vec<Evidence> = [Evidence {
+        evidence_id: "e1",
+        kind: "span",
+        path: "héllo/🦉.go",
+        commit: "abc",
+        line_start: -1,
+        line_end: 2,
+        source: "repo",
+        content_hash: "hash",
+        collected_at: "t",
+        verifier_status: "verified",
+    }]
+    let degs: Vec<str> = ["d<&>"]
+    let p = Packet {
+        packet_id: "p1",
+        schema_version: "v1",
+        repo_root: "/repo/<r>&",
+        head_commit: "abc",
+        request_id: "r1",
+        issued_at: "2026-09-05T00:00:00Z",
+        outcome: "partial",
+        freshness: Freshness {
+            head_commit: "abc",
+            head_anchor: "anchor",
+            status: "current",
+            current: true,
+            is_current: true,
+            checked_at: "2026-09-05T00:00:01Z",
+        },
+        authorization: Authorization { level: "human", reason: "why" },
+        budget: Budget {
+            max_evidence: 3,
+            used_evidence: 1,
+            max_bytes: -2,
+            used_bytes: 4,
+        },
+        evidence: .Some(items),
+        degradations: .Some(degs),
+        provenance: Provenance {
+            collector: "c",
+            tool: "t",
+            version: "v",
+            tool_version: "tv",
+        },
+        packet_hash: "h",
+    }
+    let want = r#"{"packet_id":"p1","schema_version":"v1","repo_root":"/repo/\u003cr\u003e\u0026","head_commit":"abc","request_id":"r1","issued_at":"2026-09-05T00:00:00Z","outcome":"partial","freshness":{"head_commit":"abc","head_anchor":"anchor","status":"current","current":true,"is_current":true,"checked_at":"2026-09-05T00:00:01Z"},"authorization":{"level":"human","reason":"why"},"budget":{"max_evidence":3,"used_evidence":1,"max_bytes":-2,"used_bytes":4},"evidence":[{"evidence_id":"e1","kind":"span","path":"héllo/🦉.go","commit":"abc","line_start":-1,"line_end":2,"source":"repo","content_hash":"hash","collected_at":"t","verifier_status":"verified"}],"degradations":["d\u003c\u0026\u003e"],"provenance":{"collector":"c","tool":"t","version":"v","tool_version":"tv"},"packet_hash":"h"}"#
+    assert packet_json(p) == want
+}
+
+test "packet json omits zero optional fields and renders null lists" {
+    let p = Packet {}
+    let want = r#"{"packet_id":"","schema_version":"","repo_root":"","head_commit":"","request_id":"","issued_at":"","outcome":"","freshness":{"head_commit":""},"authorization":{"level":""},"budget":{"max_evidence":0,"used_evidence":0,"max_bytes":0,"used_bytes":0},"evidence":null,"degradations":null,"provenance":{},"packet_hash":""}"#
+    assert packet_json(p) == want
+}
+
+test "packet json renders empty present lists as empty arrays" {
+    let items: Vec<Evidence> = []
+    let degs: Vec<str> = []
+    let p = Packet { evidence: .Some(items), degradations: .Some(degs) }
+    let got = packet_json(p)
+    assert got.contains(r#""evidence":[],"degradations":[],"#)
+}
+
+test "packet json handles provenance field omission and commas" {
+    let p = Packet { provenance: Provenance { tool: "t" } }
+    assert packet_json(p).contains(r#""provenance":{"tool":"t"},"packet_hash""#)
+    let q = Packet { provenance: Provenance { tool_version: "tv" } }
+    assert packet_json(q).contains(r#""provenance":{"tool_version":"tv"},"packet_hash""#)
+    let r = Packet { provenance: Provenance { collector: "c", version: "v" } }
+    assert packet_json(r).contains(r#""provenance":{"collector":"c","version":"v"},"packet_hash""#)
+    let s = Packet { provenance: Provenance { tool: "t", tool_version: "tv" } }
+    assert packet_json(s).contains(r#""provenance":{"tool":"t","tool_version":"tv"},"packet_hash""#)
+}
+
+test "packet json emits optional freshness and authorization fields only when set" {
+    let p = Packet {
+        freshness: Freshness {
+            head_commit: "h",
+            status: "current",
+            is_current: true,
+            checked_at: "later",
+        },
+        authorization: Authorization { level: "human", reason: "ok" },
+    }
+    let got = packet_json(p)
+    assert got.contains(r#""freshness":{"head_commit":"h","status":"current","is_current":true,"checked_at":"later"}"#)
+    assert got.contains(r#""authorization":{"level":"human","reason":"ok"}"#)
+    assert !got.contains("head_anchor")
+    assert !got.contains("\"current\":true")
+}

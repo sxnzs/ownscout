@@ -1,0 +1,6 @@
+Package {
+    name: "ownscout"
+    version: "0.1.0"
+    entry: "ownscout.main"
+    ffi: Ffi {}
+}

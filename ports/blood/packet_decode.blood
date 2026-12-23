@@ -1,0 +1,404 @@
+// Strict one-pass decoding of packet-v1 JSON into the contract packet.
+namespace nodepacket
+
+/// The inclusive packet size limit, in bytes.
+pub const MAX_INPUT_BYTES: u64 = 1_048_576
+
+/// The rule name for a wire-format failure.
+pub const RULE_DECODE: str = "packet_decode"
+
+/// A wire-format rejection with a canonical field path and fixed reason.
+pub struct DecodeError {
+    pub field: str
+    pub reason: str
+}
+
+/// The text of a decoding failure.
+pub fn DecodeError.text(e: DecodeError) -> str {
+    "nodepacket: ${e.field}: ${e.reason}"
+}
+
+/// The decoded packet and either contract violations or one decode failure.
+pub struct Decoded {
+    pub packet: contract.Packet
+    pub violations: Vec<contract.Violation>
+}
+
+/// Decodes one JSON packet without running contract validation.
+pub fn decode(data: [u8]) -> contract.Packet fails { DecodeError } {
+    if data.len() > MAX_INPUT_BYTES {
+        fail packet_reject("", "input exceeds 1 MiB")
+    }
+    if !std.bytes.is_valid_utf8(data) {
+        fail packet_reject("", "input is not valid UTF-8")
+    }
+    if !packet_valid_unicode_escapes(data) {
+        fail packet_reject("", "invalid Unicode escape")
+    }
+    let d = gojson.Decoder.new(data)
+    d.use_number()
+    let packet = packet_parse_packet(mut d)?
+    if !d.at_end() {
+        fail packet_reject("", "unexpected data after packet")
+    }
+    packet
+}
+
+/// Decodes a packet and validates its contract, wrapping a wire failure as one violation.
+pub fn decode_valid(data: [u8]) -> Decoded {
+    try {
+        let packet = decode(data)?
+        let violations = contract.validate_packet(packet)
+        Decoded { packet: packet, violations: violations }
+    } catch {
+        DecodeError { field: field, reason: reason } => {
+            let err = DecodeError { field: field, reason: reason }
+            let message = DecodeError.text(err)
+            Decoded {
+                packet: contract.Packet {},
+                violations: [contract.Violation {
+                    rule: RULE_DECODE.clone(),
+                    field: err.field,
+                    message: message,
+                }],
+            }
+        }
+    }
+}
+
+/// Reports whether the violations are the single strict decode rejection.
+pub fn Decoded.failed_decode(d: Decoded) -> bool {
+    d.violations.len() == 1 && d.violations[0].rule == RULE_DECODE
+}
+
+priv fn packet_reject(path: str, reason: str) -> DecodeError {
+    let field = if path == "" { "packet" } else { path.clone() }
+    DecodeError { field: field, reason: reason.clone() }
+}
+
+priv fn packet_path(parent: str, name: str) -> str {
+    if parent == "" {
+        name.clone()
+    } else {
+        "${parent}.${name}"
+    }
+}
+
+priv fn packet_mark_seen(mut seen: Vec<str>, field_path: str) fails { DecodeError } {
+    if seen.contains(field_path) {
+        fail packet_reject(field_path, "duplicate key")
+    }
+    seen.push(field_path.clone())
+}
+
+priv fn packet_token(mut d: gojson.Decoder, path: str) -> gojson.Token fails { DecodeError } {
+    try {
+        d.token()?
+    } catch {
+        fault.Failed { .. } => fail packet_reject(path, "invalid JSON")
+    }
+}
+
+priv fn packet_open(mut d: gojson.Decoder, delim: u8, path: str) fails { DecodeError } {
+    let opened = match packet_token(mut d, path)? {
+        .Open(c) => c == delim,
+        _ => false,
+    }
+    if !opened {
+        fail packet_reject(path, if delim == '{' { "expected object" } else { "expected array" })
+    }
+}
+
+priv fn packet_close(mut d: gojson.Decoder, delim: u8, path: str) fails { DecodeError } {
+    let closed = match packet_token(mut d, path)? {
+        .Close(c) => c == delim,
+        _ => false,
+    }
+    if !closed {
+        fail packet_reject(path, "invalid JSON")
+    }
+}
+
+priv fn packet_key(mut d: gojson.Decoder, path: str) -> str fails { DecodeError } {
+    match packet_token(mut d, path)? {
+        .Text(text) => text,
+        _ => fail packet_reject(path, "invalid JSON"),
+    }
+}
+
+priv fn packet_parse_string(mut d: gojson.Decoder, path: str) -> str fails { DecodeError } {
+    let token = packet_token(mut d, path)?
+    match token {
+        .Text(text) => text,
+        _ => fail packet_reject(path, "expected string"),
+    }
+}
+
+priv fn packet_parse_bool(mut d: gojson.Decoder, path: str) -> bool fails { DecodeError } {
+    let token = packet_token(mut d, path)?
+    match token {
+        .Bool(value) => value,
+        _ => fail packet_reject(path, "expected boolean"),
+    }
+}
+
+priv fn packet_parse_i64(mut d: gojson.Decoder, path: str) -> i64 fails { DecodeError } {
+    let token = packet_token(mut d, path)?
+    match token {
+        .Number(text) => match packet_parse_int_text(text) {
+            .Some(value) => value,
+            .None => fail packet_reject(path, "integer is out of range or not integral"),
+        },
+        _ => fail packet_reject(path, "expected integer"),
+    }
+}
+
+priv fn packet_parse_int_text(text: str) -> Option<i64> {
+    let n = text.len()
+    if n == 0 {
+        return .None
+    }
+    let i: u64 = 0
+    let negative = false
+    let first = text.byte(0)
+    if first == '-' {
+        negative = true
+        i = 1
+    } else if first == '+' {
+        i = 1
+    }
+    if i >= n {
+        return .None
+    }
+    let limit: u64 = if negative { 9223372036854775808 } else { 9223372036854775807 }
+    let magnitude: u64 = 0
+    while i < n {
+        let c = text.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        let digit = (c - '0').to_u64()
+        if magnitude > (limit - digit) / 10 {
+            return .None
+        }
+        magnitude = magnitude * 10 + digit
+        i += 1
+    }
+    if negative {
+        if magnitude == 9223372036854775808 {
+            return .Some(-9223372036854775807 - 1)
+        }
+        return .Some(0 - magnitude.to_i64())
+    }
+    .Some(magnitude.to_i64())
+}
+
+priv fn packet_parse_packet(mut d: gojson.Decoder) -> contract.Packet fails { DecodeError } {
+    packet_open(mut d, '{', "")?
+    let packet = contract.Packet {}
+    let seen: Vec<str> = []
+    while d.more() {
+        let key = packet_key(mut d, "")?
+        let field_path = packet_path("", key)
+        packet_mark_seen(mut seen, field_path)?
+        if key == "packet_id" {
+            packet.packet_id = packet_parse_string(mut d, field_path)?
+        } else if key == "schema_version" {
+            packet.schema_version = packet_parse_string(mut d, field_path)?
+        } else if key == "repo_root" {
+            packet.repo_root = packet_parse_string(mut d, field_path)?
+        } else if key == "head_commit" {
+            packet.head_commit = packet_parse_string(mut d, field_path)?
+        } else if key == "request_id" {
+            packet.request_id = packet_parse_string(mut d, field_path)?
+        } else if key == "issued_at" {
+            packet.issued_at = packet_parse_string(mut d, field_path)?
+        } else if key == "outcome" {
+            packet.outcome = packet_parse_string(mut d, field_path)?
+        } else if key == "freshness" {
+            packet.freshness = packet_parse_freshness(mut d, field_path)?
+        } else if key == "authorization" {
+            packet.authorization = packet_parse_authorization(mut d, field_path)?
+        } else if key == "budget" {
+            packet.budget = packet_parse_budget(mut d, field_path)?
+        } else if key == "evidence" {
+            let items = packet_parse_evidence_list(mut d, field_path)?
+            packet.evidence = .Some(items)
+        } else if key == "degradations" {
+            let items = packet_parse_string_list(mut d, field_path)?
+            packet.degradations = .Some(items)
+        } else if key == "provenance" {
+            packet.provenance = packet_parse_provenance(mut d, field_path)?
+        } else if key == "packet_hash" {
+            packet.packet_hash = packet_parse_string(mut d, field_path)?
+        } else {
+            fail packet_reject("", "unknown field")
+        }
+    }
+    packet_close(mut d, '}', "")?
+    packet
+}
+
+priv fn packet_parse_freshness(mut d: gojson.Decoder, path: str) -> contract.Freshness fails { DecodeError } {
+    packet_open(mut d, '{', path)?
+    let freshness = contract.Freshness {}
+    let seen: Vec<str> = []
+    while d.more() {
+        let key = packet_key(mut d, path)?
+        let field_path = packet_path(path, key)
+        packet_mark_seen(mut seen, field_path)?
+        if key == "head_commit" {
+            freshness.head_commit = packet_parse_string(mut d, field_path)?
+        } else if key == "head_anchor" {
+            freshness.head_anchor = packet_parse_string(mut d, field_path)?
+        } else if key == "status" {
+            freshness.status = packet_parse_string(mut d, field_path)?
+        } else if key == "current" {
+            freshness.current = packet_parse_bool(mut d, field_path)?
+        } else if key == "is_current" {
+            freshness.is_current = packet_parse_bool(mut d, field_path)?
+        } else if key == "checked_at" {
+            freshness.checked_at = packet_parse_string(mut d, field_path)?
+        } else {
+            fail packet_reject(path, "unknown field")
+        }
+    }
+    packet_close(mut d, '}', path)?
+    freshness
+}
+
+priv fn packet_parse_authorization(mut d: gojson.Decoder, path: str) -> contract.Authorization fails { DecodeError } {
+    packet_open(mut d, '{', path)?
+    let authorization = contract.Authorization {}
+    let seen: Vec<str> = []
+    while d.more() {
+        let key = packet_key(mut d, path)?
+        let field_path = packet_path(path, key)
+        packet_mark_seen(mut seen, field_path)?
+        if key == "level" {
+            authorization.level = packet_parse_string(mut d, field_path)?
+        } else if key == "reason" {
+            authorization.reason = packet_parse_string(mut d, field_path)?
+        } else {
+            fail packet_reject(path, "unknown field")
+        }
+    }
+    packet_close(mut d, '}', path)?
+    authorization
+}
+
+priv fn packet_parse_budget(mut d: gojson.Decoder, path: str) -> contract.Budget fails { DecodeError } {
+    packet_open(mut d, '{', path)?
+    let budget = contract.Budget {}
+    let seen: Vec<str> = []
+    while d.more() {
+        let key = packet_key(mut d, path)?
+        let field_path = packet_path(path, key)
+        packet_mark_seen(mut seen, field_path)?
+        if key == "max_evidence" {
+            budget.max_evidence = packet_parse_i64(mut d, field_path)?
+        } else if key == "used_evidence" {
+            budget.used_evidence = packet_parse_i64(mut d, field_path)?
+        } else if key == "max_bytes" {
+            budget.max_bytes = packet_parse_i64(mut d, field_path)?
+        } else if key == "used_bytes" {
+            budget.used_bytes = packet_parse_i64(mut d, field_path)?
+        } else {
+            fail packet_reject(path, "unknown field")
+        }
+    }
+    packet_close(mut d, '}', path)?
+    budget
+}
+
+priv fn packet_parse_evidence_item(
+    mut d: gojson.Decoder,
+    path: str,
+) -> contract.Evidence fails { DecodeError } {
+    packet_open(mut d, '{', path)?
+    let item = contract.Evidence {}
+    let seen: Vec<str> = []
+    while d.more() {
+        let key = packet_key(mut d, path)?
+        let field_path = packet_path(path, key)
+        packet_mark_seen(mut seen, field_path)?
+        if key == "evidence_id" {
+            item.evidence_id = packet_parse_string(mut d, field_path)?
+        } else if key == "kind" {
+            item.kind = packet_parse_string(mut d, field_path)?
+        } else if key == "path" {
+            item.path = packet_parse_string(mut d, field_path)?
+        } else if key == "commit" {
+            item.commit = packet_parse_string(mut d, field_path)?
+        } else if key == "line_start" {
+            item.line_start = packet_parse_i64(mut d, field_path)?
+        } else if key == "line_end" {
+            item.line_end = packet_parse_i64(mut d, field_path)?
+        } else if key == "source" {
+            item.source = packet_parse_string(mut d, field_path)?
+        } else if key == "content_hash" {
+            item.content_hash = packet_parse_string(mut d, field_path)?
+        } else if key == "collected_at" {
+            item.collected_at = packet_parse_string(mut d, field_path)?
+        } else if key == "verifier_status" {
+            item.verifier_status = packet_parse_string(mut d, field_path)?
+        } else {
+            fail packet_reject(path, "unknown field")
+        }
+    }
+    packet_close(mut d, '}', path)?
+    item
+}
+
+priv fn packet_parse_evidence_list(
+    mut d: gojson.Decoder,
+    path: str,
+) -> Vec<contract.Evidence> fails { DecodeError } {
+    packet_open(mut d, '[', path)?
+    let items: Vec<contract.Evidence> = []
+    let index: u64 = 0
+    while d.more() {
+        let item_path = "${path}[${index}]"
+        items.push(packet_parse_evidence_item(mut d, item_path)?)
+        index += 1
+    }
+    packet_close(mut d, ']', path)?
+    items
+}
+
+priv fn packet_parse_string_list(mut d: gojson.Decoder, path: str) -> Vec<str> fails { DecodeError } {
+    packet_open(mut d, '[', path)?
+    let items: Vec<str> = []
+    let index: u64 = 0
+    while d.more() {
+        let item_path = "${path}[${index}]"
+        items.push(packet_parse_string(mut d, item_path)?)
+        index += 1
+    }
+    packet_close(mut d, ']', path)?
+    items
+}
+
+priv fn packet_parse_provenance(mut d: gojson.Decoder, path: str) -> contract.Provenance fails { DecodeError } {
+    packet_open(mut d, '{', path)?
+    let provenance = contract.Provenance {}
+    let seen: Vec<str> = []
+    while d.more() {
+        let key = packet_key(mut d, path)?
+        let field_path = packet_path(path, key)
+        packet_mark_seen(mut seen, field_path)?
+        if key == "collector" {
+            provenance.collector = packet_parse_string(mut d, field_path)?
+        } else if key == "tool" {
+            provenance.tool = packet_parse_string(mut d, field_path)?
+        } else if key == "version" {
+            provenance.version = packet_parse_string(mut d, field_path)?
+        } else if key == "tool_version" {
+            provenance.tool_version = packet_parse_string(mut d, field_path)?
+        } else {
+            fail packet_reject(path, "unknown field")
+        }
+    }
+    packet_close(mut d, '}', path)?
+    provenance
+}

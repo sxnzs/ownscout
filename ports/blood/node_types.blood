@@ -1,0 +1,52 @@
+// The node-envelope-v1 document and what evaluating it yields.
+namespace node
+
+/// The largest envelope document, in bytes.
+pub const MAX_INPUT_BYTES: u64 = 1_048_576
+
+/// The most nodes in an envelope.
+pub const MAX_NODES: u64 = 256
+
+/// The most entries in one node's `depends_on` or `evidence_ids`.
+pub const MAX_REFERENCES_PER_NODE: u64 = 128
+
+/// The most references in a whole envelope.
+pub const MAX_TOTAL_REFERENCES: u64 = 4096
+
+/// An evidence graph bound to one packet.
+pub struct Envelope {
+    pub schema_version: str = ""
+    pub envelope_id: str = ""
+    pub packet_id: str = ""
+    pub packet_binding_sha256: str = ""
+    pub nodes: Vec<Node> = Vec.new()
+}
+
+/// One node of the graph.
+pub struct Node {
+    pub node_id: str = ""
+    pub depends_on: Vec<str> = Vec.new()
+    pub verifier: str = ""
+    pub evidence_ids: Vec<str> = Vec.new()
+}
+
+/// How one node fared.
+@derive(Copy, Eq)
+pub enum Status {
+    EvidenceCurrent
+    Failed
+    Blocked
+}
+
+/// The evaluation of one node. `reason` is empty when its evidence is current.
+pub struct NodeVerdict {
+    pub node_id: str
+    pub status: Status
+    pub reason: str = ""
+}
+
+/// The evaluation of a whole envelope, in graph order.
+pub struct Evaluation {
+    pub ok: bool
+    pub results: Vec<NodeVerdict>
+}

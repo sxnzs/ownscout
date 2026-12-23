@@ -1,0 +1,233 @@
+// Ledger record validation and the line-by-line ledger chain check.
+namespace ledger
+
+/// The verified length and tip hash of a ledger.
+pub struct Chain {
+    pub records: u64
+    pub tip: str
+}
+
+/// Validates a 64-character lowercase hexadecimal SHA-256 field value.
+pub fn validate_sha256(field: str, value: str) fails { fault.Failed } {
+    let valid = value.len() == 64
+    if valid {
+        for i in 0..64 {
+            let c = value.byte(i)
+            if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+                valid = false
+            }
+        }
+    }
+    if !valid {
+        fail fault.Failed { text: "${field} must be exactly 64 lowercase hexadecimal characters" }
+    }
+}
+
+/// Checks `r` against a position in the chain.
+pub fn validate_record(r: Record, expected_seq: u64, expected_prev: str) fails { fault.Failed } {
+    if r.schema_version != "ownscout-ledger-v1" {
+        fail fault.Failed { text: "schema_version must be \"ownscout-ledger-v1\"" }
+    }
+    if r.seq != expected_seq {
+        fail fault.Failed { text: "seq ${r.seq} does not follow expected sequence ${expected_seq}" }
+    }
+    if r.prev_record_hash != expected_prev {
+        fail fault.Failed { text: "prev_record_hash does not match hash chain" }
+    }
+    validate_sha256("prev_record_hash", r.prev_record_hash)?
+    validate_sha256("record_hash", r.record_hash)?
+    validate_sha256("envelope_sha256", r.envelope_sha256)?
+    validate_sha256("packet_binding_sha256", r.packet_binding_sha256)?
+    if r.ownscout_version == "" {
+        fail fault.Failed { text: "ownscout_version must be non-empty" }
+    }
+    if r.node_results.len() == 0 {
+        fail fault.Failed { text: "node_results must be non-empty" }
+    }
+    if r.node_results.len() > MAX_NODE_RESULTS {
+        fail fault.Failed { text: "node_results exceeds ${MAX_NODE_RESULTS} results" }
+    }
+    if ledger_check_contains_nul(r.schema_version) ||
+        ledger_check_contains_nul(r.prev_record_hash) ||
+        ledger_check_contains_nul(r.record_hash) ||
+        ledger_check_contains_nul(r.envelope_sha256) ||
+        ledger_check_contains_nul(r.packet_binding_sha256) ||
+        ledger_check_contains_nul(r.ownscout_version) {
+        fail fault.Failed { text: "record contains a NUL byte" }
+    }
+    let seen = Set.new<str>()
+    for i in 0..r.node_results.len() {
+        let result = r.node_results[i]
+        try {
+            ledger_check_validate_node_result(result)?
+        } catch {
+            fault.Failed { text } => fail fault.Failed { text: "node_results[${i}]: $text" }
+        }
+        if !seen.insert(result.node_id.clone()) {
+            fail fault.Failed { text: "duplicate node_id ${gotext.quote(result.node_id)}" }
+        }
+    }
+}
+
+/// Audits every line of a ledger file's bytes.
+pub fn validate_ledger(data: [u8]) -> Chain fails { fault.Failed } {
+    if data.len() != 0 && data[data.len() - 1] != '\n' {
+        fail fault.Failed { text: "nonempty ledger must end with LF" }
+    }
+    let last = Record {}
+    let count: u64 = 0
+    let offset: u64 = 0
+    while offset < data.len() {
+        let line_end = std.bytes.find_byte(data, offset, data.len(), '\n')
+        let raw = data[offset..line_end]
+        if raw.len() > MAX_RECORD_SIZE {
+            fail fault.Failed { text: "read line: bufio.Scanner: token too long" }
+        }
+        offset = line_end + 1
+        let trimmed = ledger_check_trim_space(ledger_check_drop_cr(raw))
+        if trimmed.len() == 0 {
+            fail fault.Failed { text: "empty or blank line" }
+        }
+        let record = try {
+            ledger_decode_record(trimmed)?
+        } catch {
+            fault.Failed { text } => fail fault.Failed { text: "line ${count + 1}: $text" }
+        }
+        let expected_seq = count + 1
+        let expected_prev = if count == 0 {
+            ZERO_HASH.clone()
+        } else {
+            last.record_hash.clone()
+        }
+        try {
+            validate_record(record, expected_seq, expected_prev)?
+        } catch {
+            fault.Failed { text } => fail fault.Failed { text: "line ${count + 1}: $text" }
+        }
+        if record.record_hash != hash_record(record) {
+            fail fault.Failed { text: "line ${count + 1}: record_hash does not match canonical record" }
+        }
+        last = record
+        count += 1
+    }
+    Chain {
+        records: count,
+        tip: if count == 0 { "" } else { last.record_hash },
+    }
+}
+
+priv fn ledger_check_validate_node_result(result: NodeResult) fails { fault.Failed } {
+    try {
+        ledger_check_identifier(result.node_id)?
+    } catch {
+        fault.Failed { text } => fail fault.Failed { text: "node_id: $text" }
+    }
+    if result.status != "evidence_current" && result.status != "failed" && result.status != "blocked" {
+        fail fault.Failed { text: "status ${gotext.quote(result.status)} is invalid" }
+    }
+    if ledger_check_contains_nul(result.node_id) ||
+        ledger_check_contains_nul(result.status) ||
+        ledger_check_contains_nul(result.reason) {
+        fail fault.Failed { text: "contains a NUL byte" }
+    }
+}
+
+priv fn ledger_check_identifier(value: str) fails { fault.Failed } {
+    if value.len() < 1 || value.len() > 128 {
+        fail fault.Failed { text: "must contain 1-128 ASCII identifier characters" }
+    }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        let alphanumeric = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if i == 0 {
+            if !alphanumeric {
+                fail fault.Failed { text: "must start with an ASCII alphanumeric character" }
+            }
+        } else if !alphanumeric && c != '.' && c != '_' && c != '-' && c != ':' {
+            fail fault.Failed { text: "contains an invalid character" }
+        }
+    }
+}
+
+priv fn ledger_check_contains_nul(value: str) -> bool {
+    for c in value.chars() {
+        if c == 0 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ledger_check_drop_cr(raw: [u8]) -> [u8] {
+    if raw.len() > 0 && raw[raw.len() - 1] == '\r' {
+        raw[0..raw.len() - 1]
+    } else {
+        raw
+    }
+}
+
+priv fn ledger_check_trim_space(data: [u8]) -> [u8] {
+    let start: u64 = 0
+    let end = data.len()
+    while start < end {
+        let step = ledger_check_leading_space_step(data, start)
+        if step == 0 {
+            break
+        }
+        start += step
+    }
+    while end > start {
+        let step = ledger_check_trailing_space_step(data, start, end)
+        if step == 0 {
+            break
+        }
+        end -= step
+    }
+    data[start..end]
+}
+
+priv fn ledger_check_leading_space_step(data: [u8], at: u64) -> u64 {
+    let b = data[at]
+    if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0b || b == 0x0c {
+        return 1
+    }
+    if b < 0x80 {
+        return 0
+    }
+    try {
+        let decoded = std.bytes.decode_utf8_at(data, at)?
+        if ledger_check_is_space(decoded.c) { decoded.len } else { 0 }
+    } catch {
+        std.Malformed { .. } => 0
+    }
+}
+
+priv fn ledger_check_trailing_space_step(data: [u8], start: u64, end: u64) -> u64 {
+    let probe = end - 1
+    while probe > start && (data[probe] & 0xc0) == 0x80 && end - probe < 4 {
+        probe -= 1
+    }
+    try {
+        let decoded = std.bytes.decode_utf8_at(data, probe)?
+        if probe + decoded.len == end && ledger_check_is_space(decoded.c) {
+            decoded.len
+        } else {
+            0
+        }
+    } catch {
+        std.Malformed { .. } => 0
+    }
+}
+
+priv fn ledger_check_is_space(c: std.text.Char) -> bool {
+    if c >= 9 && c <= 13 {
+        return true
+    }
+    if c == 32 || c == 133 || c == 160 || c == 5760 {
+        return true
+    }
+    if c >= 8192 && c <= 8202 {
+        return true
+    }
+    c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288
+}

@@ -1,0 +1,316 @@
+// Packet schema v1 validation and default-action resolution.
+namespace contract
+
+/// Rule name for missing required fields.
+pub const RULE_REQUIRED_FIELD: str = "required_field"
+/// Rule name for an unsupported schema version.
+pub const RULE_SCHEMA_VERSION: str = "schema_version"
+/// Rule name for an unknown outcome.
+pub const RULE_OUTCOME: str = "outcome"
+/// Rule name for freshness anchor and status mismatches.
+pub const RULE_FRESHNESS: str = "freshness"
+/// Rule name for budget counter problems.
+pub const RULE_BUDGET: str = "budget"
+/// Rule name for degradation problems.
+pub const RULE_DEGRADATIONS: str = "degradations"
+/// Rule name for complete-packet evidence requirements.
+pub const RULE_EVIDENCE: str = "evidence"
+/// Rule name for malformed evidence entries.
+pub const RULE_MALFORMED_EVIDENCE: str = "malformed_evidence"
+/// Rule name for forbidden autonomous authorization.
+pub const RULE_AUTHORIZATION: str = "authorization"
+
+/// The outcome of validating a packet and resolving its action.
+pub struct Evaluation {
+    pub valid: bool
+    pub action: str
+    pub authorization_level: str
+    pub violations: Vec<Violation>
+}
+
+/// Returns the action schema v1 assigns to an outcome, or `.None` when unknown.
+pub fn default_action(outcome: str) -> Option<str> {
+    if outcome == "complete" {
+        return .Some("autonomous_proceed")
+    }
+    if outcome == "partial" || outcome == "needs_more_evidence" {
+        return .Some("bounded_more_evidence")
+    }
+    if outcome == "partial_degraded" || outcome == "no_match" {
+        return .Some("autonomous_proceed")
+    }
+    if outcome == "stale" {
+        return .Some("bounded_refresh")
+    }
+    if outcome == "unavailable" || outcome == "blocked" {
+        return .Some("blocked")
+    }
+    if outcome == "failed_verification" {
+        return .Some("quarantine")
+    }
+    if outcome == "budget_exhausted" {
+        return .Some("human_approval")
+    }
+    .None
+}
+
+/// Validates `p` and resolves its action, failing closed to blocked on any violation.
+pub fn evaluate_packet(p: Packet) -> Evaluation {
+    let violations = validate_packet(p)
+    let action = if violations.len() != 0 {
+        "blocked"
+    } else {
+        default_action(p.outcome) ?? "blocked"
+    }
+    let trimmed = gotext.trim_space(p.authorization.level)
+    let authorization_level = if trimmed == "" { "unknown" } else { trimmed.clone() }
+    let valid = violations.len() == 0
+    Evaluation { valid, action, authorization_level, violations }
+}
+
+/// Returns every deterministic contract violation of `p`, in contract order.
+pub fn validate_packet(p: Packet) -> Vec<Violation> {
+    let violations: Vec<Violation> = []
+    contract_check_required(mut violations, "packet_id", p.packet_id)
+    contract_check_required(mut violations, "schema_version", p.schema_version)
+    contract_check_required(mut violations, "repo_root", p.repo_root)
+    contract_check_required(mut violations, "head_commit", p.head_commit)
+    contract_check_required(mut violations, "request_id", p.request_id)
+    contract_check_required(mut violations, "issued_at", p.issued_at)
+    contract_check_required(mut violations, "outcome", p.outcome)
+    contract_check_required(mut violations, "packet_hash", p.packet_hash)
+
+    if contract_freshness_empty(p.freshness) {
+        contract_add(mut violations, RULE_REQUIRED_FIELD, "freshness", "required field is missing")
+    }
+    if gotext.is_blank(p.authorization.level) {
+        contract_add(mut violations, RULE_REQUIRED_FIELD, "authorization", "required field is missing")
+    }
+    if contract_budget_empty(p.budget) {
+        contract_add(mut violations, RULE_REQUIRED_FIELD, "budget", "required field is missing")
+    }
+    if p.evidence.is_none() {
+        contract_add(mut violations, RULE_REQUIRED_FIELD, "evidence", "required field is missing")
+    }
+    if p.degradations.is_none() {
+        contract_add(mut violations, RULE_REQUIRED_FIELD, "degradations", "required field is missing")
+    }
+    if contract_provenance_empty(p.provenance) {
+        contract_add(mut violations, RULE_REQUIRED_FIELD, "provenance", "required field is missing")
+    }
+
+    if p.schema_version != "v1" {
+        contract_add(mut violations, RULE_SCHEMA_VERSION, "schema_version", "must be v1")
+    }
+    if !contract_valid_outcome(p.outcome) {
+        contract_add(mut violations, RULE_OUTCOME, "outcome", "unknown outcome")
+    }
+
+    contract_validate_freshness(p, mut violations)
+    contract_validate_budget(p, mut violations)
+    contract_validate_degradations(p, mut violations)
+    contract_validate_evidence(p, mut violations)
+    contract_validate_authorization(p, mut violations)
+    violations
+}
+
+priv fn contract_add(mut violations: Vec<Violation>, rule: str, field: str, message: str) {
+    violations.push(Violation {
+        rule: rule.clone(),
+        field: field.clone(),
+        message: message.clone(),
+    })
+}
+
+priv fn contract_check_required(mut violations: Vec<Violation>, field: str, value: str) {
+    if gotext.is_blank(value) {
+        contract_add(mut violations, RULE_REQUIRED_FIELD, field, "required field is missing")
+    }
+}
+
+priv fn contract_valid_outcome(outcome: str) -> bool {
+    default_action(outcome).is_some()
+}
+
+priv fn contract_freshness_empty(f: Freshness) -> bool {
+    gotext.is_blank(f.head_commit) &&
+        gotext.is_blank(f.head_anchor) &&
+        gotext.is_blank(f.status) &&
+        !f.current &&
+        !f.is_current &&
+        gotext.is_blank(f.checked_at)
+}
+
+priv fn contract_freshness_current(f: Freshness) -> bool {
+    let status = std.text.lower(gotext.trim_space(f.status))
+    if status == "current" || status == "fresh" {
+        true
+    } else {
+        f.current || f.is_current
+    }
+}
+
+priv fn contract_budget_empty(b: Budget) -> bool {
+    b.max_evidence == 0 &&
+        b.used_evidence == 0 &&
+        b.max_bytes == 0 &&
+        b.used_bytes == 0
+}
+
+priv fn contract_provenance_empty(p: Provenance) -> bool {
+    gotext.is_blank(p.collector) &&
+        gotext.is_blank(p.tool) &&
+        gotext.is_blank(p.version) &&
+        gotext.is_blank(p.tool_version)
+}
+
+priv fn contract_valid_verifier_status(status: str) -> bool {
+    status == "verified" ||
+        status == "unverified" ||
+        status == "failed" ||
+        status == "unavailable" ||
+        status == "pending"
+}
+
+priv fn contract_is_autonomous(level: str) -> bool {
+    let normalized = std.text.lower(gotext.trim_space(level))
+    normalized == "autonomous" ||
+        normalized == "autonomous_proceed" ||
+        normalized == "autonomous-proceed"
+}
+
+priv fn contract_validate_freshness(p: Packet, mut violations: Vec<Violation>) {
+    let first = gotext.trim_space(p.freshness.head_commit)
+    let anchor = if first == "" { gotext.trim_space(p.freshness.head_anchor) } else { first }
+    if p.head_commit != "" && anchor != "" && anchor != p.head_commit {
+        contract_add(mut violations, RULE_FRESHNESS, "freshness.head_commit", "freshness head anchor does not match packet head_commit")
+    }
+    if p.freshness.head_commit != "" &&
+        p.freshness.head_anchor != "" &&
+        p.freshness.head_commit != p.freshness.head_anchor {
+        contract_add(mut violations, RULE_FRESHNESS, "freshness.head_anchor", "freshness head anchors disagree")
+    }
+    if p.outcome != "complete" {
+        return
+    }
+    if anchor == "" {
+        contract_add(mut violations, RULE_FRESHNESS, "freshness.head_commit", "complete packet requires a freshness head anchor")
+    }
+    if !contract_freshness_current(p.freshness) {
+        contract_add(mut violations, RULE_FRESHNESS, "freshness.status", "complete packet requires current freshness")
+    }
+}
+
+priv fn contract_validate_budget(p: Packet, mut violations: Vec<Violation>) {
+    if contract_budget_empty(p.budget) {
+        contract_add(mut violations, RULE_BUDGET, "budget", "budget must contain counters")
+        return
+    }
+    if p.budget.max_evidence < 0 {
+        contract_add(mut violations, RULE_BUDGET, "budget.max_evidence", "budget counter cannot be negative")
+    }
+    if p.budget.used_evidence < 0 {
+        contract_add(mut violations, RULE_BUDGET, "budget.used_evidence", "budget counter cannot be negative")
+    }
+    if p.budget.max_bytes < 0 {
+        contract_add(mut violations, RULE_BUDGET, "budget.max_bytes", "budget counter cannot be negative")
+    }
+    if p.budget.used_bytes < 0 {
+        contract_add(mut violations, RULE_BUDGET, "budget.used_bytes", "budget counter cannot be negative")
+    }
+    if p.budget.used_evidence > p.budget.max_evidence {
+        contract_add(mut violations, RULE_BUDGET, "budget.used_evidence", "used evidence exceeds max_evidence")
+    }
+    if p.budget.used_bytes > p.budget.max_bytes {
+        contract_add(mut violations, RULE_BUDGET, "budget.used_bytes", "used bytes exceeds max_bytes")
+    }
+}
+
+priv fn contract_validate_degradations(p: Packet, mut violations: Vec<Violation>) {
+    if p.degradations is .Some(items) {
+        for i in 0..items.len() {
+            if gotext.is_blank(items[i]) {
+                contract_add(mut violations, RULE_DEGRADATIONS, "degradations[${i}]", "degradation must not be empty")
+            }
+        }
+        if p.outcome == "complete" && items.len() != 0 {
+            contract_add(mut violations, RULE_DEGRADATIONS, "degradations", "complete packet cannot contain degradations")
+        }
+    }
+}
+
+priv fn contract_validate_evidence(p: Packet, mut violations: Vec<Violation>) {
+    if p.evidence is .Some(items) {
+        for i in 0..items.len() {
+            contract_validate_evidence_item(p.outcome, i, items[i], mut violations)
+        }
+    }
+    if p.outcome == "complete" {
+        let no_evidence = true
+        if p.evidence is .Some(items) {
+            no_evidence = items.len() == 0
+        }
+        if no_evidence {
+            contract_add(mut violations, RULE_EVIDENCE, "evidence", "complete packet requires at least one evidence entry")
+        }
+    }
+}
+
+priv fn contract_validate_evidence_item(
+    outcome: str,
+    index: u64,
+    e: Evidence,
+    mut violations: Vec<Violation>,
+) {
+    contract_check_evidence_field(mut violations, index, "evidence_id", e.evidence_id)
+    contract_check_evidence_field(mut violations, index, "kind", e.kind)
+    contract_check_evidence_field(mut violations, index, "path", e.path)
+    contract_check_evidence_field(mut violations, index, "commit", e.commit)
+    contract_check_evidence_field(mut violations, index, "source", e.source)
+    contract_check_evidence_field(mut violations, index, "content_hash", e.content_hash)
+    contract_check_evidence_field(mut violations, index, "collected_at", e.collected_at)
+    contract_check_evidence_field(mut violations, index, "verifier_status", e.verifier_status)
+    if e.line_start < 1 {
+        contract_add(mut violations, RULE_MALFORMED_EVIDENCE, "evidence[${index}].line_start", "line_start must be at least 1")
+    }
+    if e.line_end < 1 {
+        contract_add(mut violations, RULE_MALFORMED_EVIDENCE, "evidence[${index}].line_end", "line_end must be at least 1")
+    }
+    if e.line_start >= 1 && e.line_end >= 1 && e.line_end < e.line_start {
+        contract_add(mut violations, RULE_MALFORMED_EVIDENCE, "evidence[${index}]", "line_end must be greater than or equal to line_start")
+    }
+    if !contract_valid_verifier_status(e.verifier_status) {
+        contract_add(mut violations, RULE_MALFORMED_EVIDENCE, "evidence[${index}].verifier_status", "unknown verifier status")
+    }
+    if outcome == "complete" && e.verifier_status != "verified" {
+        contract_add(mut violations, RULE_EVIDENCE, "evidence[${index}].verifier_status", "complete packet requires verified evidence")
+    }
+}
+
+priv fn contract_check_evidence_field(
+    mut violations: Vec<Violation>,
+    index: u64,
+    name: str,
+    value: str,
+) {
+    if gotext.is_blank(value) {
+        contract_add(
+            mut violations,
+            RULE_MALFORMED_EVIDENCE,
+            "evidence[${index}].${name}",
+            "required evidence field is missing",
+        )
+    }
+}
+
+priv fn contract_validate_authorization(p: Packet, mut violations: Vec<Violation>) {
+    if !contract_is_autonomous(p.authorization.level) {
+        return
+    }
+    if p.outcome == "failed_verification" ||
+        p.outcome == "blocked" ||
+        p.outcome == "unavailable" ||
+        p.outcome == "budget_exhausted" {
+        contract_add(mut violations, RULE_AUTHORIZATION, "authorization.level", "autonomous authorization is forbidden for this outcome")
+    }
+}

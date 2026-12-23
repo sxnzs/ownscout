@@ -1,0 +1,15 @@
+// The one result every command produces.
+namespace cli
+
+/// The version the program reports and records in the ledger.
+pub const VERSION: str = "0.1.0"
+
+/// A command result, rendered as text or as one JSON line. `code` is the exit code.
+pub struct Outcome {
+    pub command: str
+    pub ok: bool
+    pub summary: str
+    pub details: Vec<str>
+    pub next_action: str
+    pub code: u8
+}

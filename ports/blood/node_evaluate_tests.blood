@@ -1,0 +1,1122 @@
+// Tests for packet binding, envelope validation and graph evaluation.
+namespace node
+
+priv fn node_eval_test_packet() -> contract.Packet {
+    let evidence: Vec<contract.Evidence> = [
+        contract.Evidence {
+            evidence_id: "e1",
+            kind: "file",
+            path: "one.go",
+            commit: "abc123",
+            line_start: 1,
+            line_end: 2,
+            source: "repository",
+            content_hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            collected_at: "2026-09-05T00:00:00Z",
+            verifier_status: "verified",
+        },
+        contract.Evidence {
+            evidence_id: "e2",
+            kind: "file",
+            path: "two.go",
+            commit: "abc123",
+            line_start: 3,
+            line_end: 4,
+            source: "repository",
+            content_hash: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            collected_at: "2026-09-05T00:00:00Z",
+            verifier_status: "verified",
+        },
+    ]
+    let degradations: Vec<str> = []
+    contract.Packet {
+        packet_id: "packet-1",
+        schema_version: "v1",
+        repo_root: "/repo",
+        head_commit: "abc123",
+        request_id: "request-1",
+        issued_at: "2026-09-05T00:00:00Z",
+        outcome: "complete",
+        freshness: contract.Freshness { head_commit: "abc123", status: "current" },
+        authorization: contract.Authorization { level: "autonomous" },
+        budget: contract.Budget {
+            max_evidence: 128,
+            used_evidence: 2,
+            max_bytes: 1024,
+            used_bytes: 10,
+        },
+        evidence: .Some(evidence),
+        degradations: .Some(degradations),
+        provenance: contract.Provenance { collector: "test", version: "1" },
+        packet_hash: "untrusted-producer-hash",
+    }
+}
+
+priv fn node_eval_test_node(id: str) -> Node {
+    Node {
+        node_id: id.clone(),
+        depends_on: [],
+        verifier: "evidence.current",
+        evidence_ids: ["e1"],
+    }
+}
+
+priv fn node_eval_test_node_with_deps(id: str, deps: Vec<str>) -> Node {
+    Node {
+        node_id: id.clone(),
+        depends_on: deps.clone(),
+        verifier: "evidence.current",
+        evidence_ids: ["e1"],
+    }
+}
+
+priv fn node_eval_test_evidence_items(p: contract.Packet) -> Vec<contract.Evidence> {
+    let cloned = p.evidence.clone()
+    match cloned {
+        .Some(items) => items,
+        .None => [],
+    }
+}
+
+priv fn node_eval_test_envelope(p: contract.Packet, binding: str, nodes: Vec<Node>) -> Envelope {
+    Envelope {
+        schema_version: "node-envelope-v1",
+        envelope_id: "envelope-1",
+        packet_id: p.packet_id.clone(),
+        packet_binding_sha256: binding.clone(),
+        nodes: nodes.clone(),
+    }
+}
+
+priv fn node_eval_test_env_one(p: contract.Packet, binding: str) -> Envelope {
+    let nodes: Vec<Node> = [node_eval_test_node("a")]
+    node_eval_test_envelope(p, binding, nodes)
+}
+
+priv fn node_eval_test_env_two(p: contract.Packet, binding: str) -> Envelope {
+    let nodes: Vec<Node> = [
+        node_eval_test_node("a"),
+        node_eval_test_node_with_deps("b", ["a"]),
+    ]
+    node_eval_test_envelope(p, binding, nodes)
+}
+
+priv fn node_eval_test_verification(id: str, status: evidence.Status) -> evidence.Verification {
+    evidence.Verification {
+        evidence_id: id.clone(),
+        path: "",
+        status: status,
+    }
+}
+
+priv fn node_eval_test_verified_report(ids: Vec<str>) -> evidence.Report {
+    let results = Vec.with_capacity<evidence.Verification>(ids.len())
+    for id in ids {
+        results.push(node_eval_test_verification(id, evidence.Status.Verified))
+    }
+    evidence.Report { ok: true, results: results }
+}
+
+priv fn node_eval_test_status_case(report: evidence.Report, want: Status) {
+    let packet = node_eval_test_packet()
+    let binding = canonical_packet_binding(packet)
+    let env = node_eval_test_env_one(packet, binding)
+    let got = evaluate_envelope(env, packet, binding, report)
+    assert got.ok == (want is .EvidenceCurrent)
+    assert got.results.len() == 1
+    if got.results.len() == 1 {
+        assert got.results[0].node_id == "a"
+        assert got.results[0].status == want
+        if want is .Failed {
+            assert got.results[0].reason.contains("e1")
+        }
+    }
+}
+
+priv fn node_eval_test_reject_invalid(env: Envelope, packet: contract.Packet, binding: str, want: str) {
+    let err = try {
+        validate_envelope(env, packet, binding)?
+        ""
+    } catch {
+        fault.Failed { text } => text
+    }
+    assert err.contains(want)
+    let report = node_eval_test_verified_report(["e1", "e2"])
+    let got = evaluate_envelope(env, packet, binding, report)
+    assert !got.ok
+    assert got.results.len() == 0
+}
+
+priv fn node_eval_test_validate_case(env: Envelope, packet: contract.Packet, binding: str, valid: bool) {
+    let err = try {
+        validate_envelope(env, packet, binding)?
+        ""
+    } catch {
+        fault.Failed { text } => text
+    }
+    assert (err == "") == valid
+    if !valid {
+        let got = evaluate_envelope(env, packet, binding, node_eval_test_verified_report(["e1", "e2"]))
+        assert !got.ok
+        assert got.results.len() == 0
+    }
+}
+
+priv fn node_eval_test_valid_identifier(id: str) -> str {
+    let packet = node_eval_test_packet()
+    packet.packet_id = id.clone()
+    let items = node_eval_test_evidence_items(packet)
+    items[0].evidence_id = id.clone()
+    packet.evidence = .Some(items)
+    let target = node_eval_test_node(id)
+    target.evidence_ids = [id.clone()]
+    let consumer = node_eval_test_node_with_deps("consumer", [id.clone()])
+    consumer.evidence_ids = [id.clone()]
+    let nodes: Vec<Node> = [target, consumer]
+    let binding = canonical_packet_binding(packet)
+    let env = node_eval_test_envelope(packet, binding, nodes)
+    env.envelope_id = id.clone()
+    try {
+        validate_envelope(env, packet, binding)?
+        ""
+    } catch {
+        fault.Failed { text } => text
+    }
+}
+
+priv fn node_eval_test_invalid_identifier_case(field: str, id: str) {
+    let packet = node_eval_test_packet()
+    let env = node_eval_test_env_one(packet, "")
+    if field == "envelope_id" {
+        env.envelope_id = id.clone()
+    } else if field == "packet_id" {
+        packet.packet_id = id.clone()
+        env.packet_id = id.clone()
+    } else if field == "node_id" {
+        env.nodes[0].node_id = id.clone()
+    } else if field == "depends_on" {
+        let refs: Vec<str> = [id.clone()]
+        env.nodes[0].depends_on = refs
+    } else if field == "evidence_ids" {
+        let refs: Vec<str> = [id.clone()]
+        env.nodes[0].evidence_ids = refs
+    } else {
+        let items = node_eval_test_evidence_items(packet)
+        items[1].evidence_id = id.clone()
+        packet.evidence = .Some(items)
+    }
+    let binding = canonical_packet_binding(packet)
+    env.packet_binding_sha256 = binding.clone()
+    let err = try {
+        validate_envelope(env, packet, binding)?
+        ""
+    } catch {
+        fault.Failed { text } => text
+    }
+    assert err.contains(field)
+}
+
+priv fn node_eval_test_evidence_ids(count: u64) -> Vec<str> {
+    let ids = Vec.with_capacity<str>(count)
+    for i in 0..count {
+        ids.push("e${i + 1}")
+    }
+    ids
+}
+
+priv fn node_eval_test_limit_packet() -> contract.Packet {
+    let packet = node_eval_test_packet()
+    let items = node_eval_test_evidence_items(packet)
+    let base = items[0].clone()
+    let evidence = Vec.with_capacity<contract.Evidence>(129)
+    for i in 0..129 {
+        let item = base.clone()
+        item.evidence_id = "e${i + 1}"
+        evidence.push(item)
+    }
+    packet.evidence = .Some(evidence)
+    packet
+}
+
+priv fn node_eval_test_limit_nodes(count: u64, refs: u64) -> Vec<Node> {
+    let nodes = Vec.with_capacity<Node>(count)
+    for i in 0..count {
+        let id = if i < 10 {
+            "n00$i"
+        } else if i < 100 {
+            "n0$i"
+        } else {
+            "n$i"
+        }
+        let node = node_eval_test_node(id)
+        node.evidence_ids = node_eval_test_evidence_ids(refs)
+        nodes.push(node)
+    }
+    nodes
+}
+
+priv fn node_eval_test_limit_with_deps(count: u64, refs: u64) -> Vec<Node> {
+    let nodes = node_eval_test_limit_nodes(count + 1, 1)
+    for i in 0..count {
+        nodes[count].depends_on.push(nodes[i].node_id.clone())
+    }
+    nodes[count].evidence_ids = node_eval_test_evidence_ids(refs)
+    nodes
+}
+
+priv fn node_eval_test_limit_combined(over: bool) -> Vec<Node> {
+    let nodes = node_eval_test_limit_nodes(32, 128)
+    let deps: Vec<str> = [nodes[1].node_id.clone()]
+    nodes[0].depends_on = deps
+    if !over {
+        nodes[0].evidence_ids = node_eval_test_evidence_ids(127)
+    }
+    nodes
+}
+
+priv fn node_eval_test_limit_case(nodes: Vec<Node>, valid: bool, want: str) {
+    let packet = node_eval_test_limit_packet()
+    let binding = canonical_packet_binding(packet)
+    let node_count = nodes.len()
+    let env = node_eval_test_envelope(packet, binding, nodes)
+    let err = try {
+        validate_envelope(env, packet, binding)?
+        ""
+    } catch {
+        fault.Failed { text } => text
+    }
+    assert (err == "") == valid
+    if !valid {
+        assert err.contains(want)
+    }
+    let report = node_eval_test_verified_report(node_eval_test_evidence_ids(129))
+    let got = evaluate_envelope(env, packet, binding, report)
+    assert got.ok == valid
+    if valid {
+        assert got.results.len() == node_count
+    } else {
+        assert got.results.len() == 0
+    }
+}
+
+priv fn node_eval_test_permute(mut nodes: Vec<Node>, start: u64, packet: contract.Packet, binding: str) {
+    if start == nodes.len() {
+        let env = node_eval_test_envelope(packet, binding, nodes)
+        let got = evaluate_envelope(env, packet, binding, node_eval_test_verified_report(["e1"]))
+        assert got.ok
+        assert got.results.len() == 5
+        let want: Vec<str> = ["a", "b", "c", "d", "z"]
+        for i in 0..5 {
+            assert got.results[i].node_id == want[i]
+            assert got.results[i].status is .EvidenceCurrent
+        }
+        return
+    }
+    for i in start..nodes.len() {
+        nodes.swap(start, i)
+        node_eval_test_permute(mut nodes, start + 1, packet, binding)
+        nodes.swap(start, i)
+    }
+}
+
+test "canonical packet binding hashes cleared packet json" {
+    let packet = node_eval_test_packet()
+    let binding = canonical_packet_binding(packet)
+    assert packet.packet_hash == "untrusted-producer-hash"
+    assert binding == "cf76ab6aa483f14eacdfae0ac1572ae0db0388bccb7872b087091b2994836004"
+    assert binding.len() == 64
+    assert std.enc.is_lower_hex(binding)
+}
+
+test "canonical packet binding ignores producer hash" {
+    let packet = node_eval_test_packet()
+    let binding = canonical_packet_binding(packet)
+    let hashes: Vec<str> = ["", "different", binding.clone(), std.text.repeat("0", 64)]
+    for hash in hashes {
+        let copy = packet.clone()
+        copy.packet_hash = hash.clone()
+        assert canonical_packet_binding(copy) == binding
+    }
+}
+
+test "canonical packet binding changes with every packet field" {
+    let packet = node_eval_test_packet()
+    let binding = canonical_packet_binding(packet)
+
+    let changed = packet.clone()
+    changed.packet_id = "packet-2"
+    assert canonical_packet_binding(changed) != binding
+
+    let changed = packet.clone()
+    changed.schema_version = "v2"
+    assert canonical_packet_binding(changed) != binding
+
+    let changed = packet.clone()
+    changed.repo_root = "/other"
+    assert canonical_packet_binding(changed) != binding
+
+    let changed = packet.clone()
+    changed.head_commit = "def456"
+    assert canonical_packet_binding(changed) != binding
+
+    let changed = packet.clone()
+    changed.request_id = "request-2"
+    assert canonical_packet_binding(changed) != binding
+
+    let changed = packet.clone()
+    changed.issued_at = "later"
+    assert canonical_packet_binding(changed) != binding
+
+    let changed = packet.clone()
+    changed.outcome = "blocked"
+    assert canonical_packet_binding(changed) != binding
+
+    let changed = packet.clone()
+    changed.freshness.current = true
+    assert canonical_packet_binding(changed) != binding
+
+    let changed = packet.clone()
+    changed.authorization.level = "blocked"
+    assert canonical_packet_binding(changed) != binding
+
+    let changed = packet.clone()
+    changed.budget.max_bytes += 1
+    assert canonical_packet_binding(changed) != binding
+
+    let changed = packet.clone()
+    let items = node_eval_test_evidence_items(changed)
+    items[0].content_hash = "changed"
+    changed.evidence = .Some(items)
+    assert canonical_packet_binding(changed) != binding
+
+    let changed = packet.clone()
+    let items = node_eval_test_evidence_items(changed)
+    items[0].path = "changed.go"
+    changed.evidence = .Some(items)
+    assert canonical_packet_binding(changed) != binding
+
+    let changed = packet.clone()
+    let items = node_eval_test_evidence_items(changed)
+    items[0].verifier_status = "failed"
+    changed.evidence = .Some(items)
+    assert canonical_packet_binding(changed) != binding
+
+    let changed = packet.clone()
+    let items = node_eval_test_evidence_items(changed)
+    items.swap(0, 1)
+    changed.evidence = .Some(items)
+    assert canonical_packet_binding(changed) != binding
+
+    let changed = packet.clone()
+    changed.degradations = .Some(["limited"])
+    assert canonical_packet_binding(changed) != binding
+
+    let changed = packet.clone()
+    changed.degradations = .None
+    assert canonical_packet_binding(changed) != binding
+
+    let changed = packet.clone()
+    changed.provenance.version = "2"
+    assert canonical_packet_binding(changed) != binding
+}
+
+test "evaluation follows graph order for every permutation" {
+    let packet = node_eval_test_packet()
+    let binding = canonical_packet_binding(packet)
+    let nodes: Vec<Node> = [
+        node_eval_test_node("z"),
+        node_eval_test_node_with_deps("d", ["c", "b"]),
+        node_eval_test_node_with_deps("b", ["a"]),
+        node_eval_test_node_with_deps("c", ["a"]),
+        node_eval_test_node("a"),
+    ]
+    node_eval_test_permute(mut nodes, 0, packet, binding)
+}
+
+test "evaluation maps evidence report statuses to node statuses" {
+    let one_verified: Vec<evidence.Verification> = [
+        node_eval_test_verification("e1", evidence.Status.Verified),
+    ]
+    node_eval_test_status_case(evidence.Report { ok: true, results: one_verified, verified_count: 999 }, Status.EvidenceCurrent)
+
+    let one_failed: Vec<evidence.Verification> = [
+        node_eval_test_verification("e1", evidence.Status.Failed),
+    ]
+    node_eval_test_status_case(evidence.Report { ok: true, results: one_failed, verified_count: 999 }, Status.Failed)
+
+    let one_skipped: Vec<evidence.Verification> = [
+        node_eval_test_verification("e1", evidence.Status.Skipped),
+    ]
+    node_eval_test_status_case(evidence.Report { ok: true, results: one_skipped, verified_count: 999 }, Status.Failed)
+
+    let empty: Vec<evidence.Verification> = []
+    node_eval_test_status_case(evidence.Report { ok: true, results: empty, verified_count: 999 }, Status.Failed)
+
+    let upper_id: Vec<evidence.Verification> = [
+        node_eval_test_verification("E1", evidence.Status.Verified),
+    ]
+    node_eval_test_status_case(evidence.Report { ok: true, results: upper_id, verified_count: 999 }, Status.Failed)
+
+    let spaced_id: Vec<evidence.Verification> = [
+        node_eval_test_verification("e1 ", evidence.Status.Verified),
+    ]
+    node_eval_test_status_case(evidence.Report { ok: true, results: spaced_id, verified_count: 999 }, Status.Failed)
+
+    let failure_then_verified: Vec<evidence.Verification> = [
+        node_eval_test_verification("e1", evidence.Status.Failed),
+        node_eval_test_verification("e1", evidence.Status.Verified),
+    ]
+    node_eval_test_status_case(
+        evidence.Report { ok: true, results: failure_then_verified, verified_count: 999 },
+        Status.Failed,
+    )
+
+    let verified_then_skipped: Vec<evidence.Verification> = [
+        node_eval_test_verification("e1", evidence.Status.Verified),
+        node_eval_test_verification("e1", evidence.Status.Skipped),
+    ]
+    node_eval_test_status_case(
+        evidence.Report { ok: true, results: verified_then_skipped, verified_count: 999 },
+        Status.Failed,
+    )
+
+    let repeated_verified: Vec<evidence.Verification> = [
+        node_eval_test_verification("e1", evidence.Status.Verified),
+        node_eval_test_verification("e1", evidence.Status.Verified),
+    ]
+    node_eval_test_status_case(
+        evidence.Report { ok: true, results: repeated_verified, verified_count: 999 },
+        Status.EvidenceCurrent,
+    )
+}
+
+test "evaluation checks every evidence reference of a node" {
+    let missing = node_eval_test_verified_report(["e1"])
+    node_eval_test_two_ref_case(missing, Status.Failed)
+
+    let results: Vec<evidence.Verification> = [
+        node_eval_test_verification("e1", evidence.Status.Verified),
+        node_eval_test_verification("e2", evidence.Status.Failed),
+    ]
+    node_eval_test_two_ref_case(evidence.Report { ok: true, results: results }, Status.Failed)
+
+    let results: Vec<evidence.Verification> = [
+        node_eval_test_verification("e1", evidence.Status.Verified),
+        node_eval_test_verification("e2", evidence.Status.Skipped),
+    ]
+    node_eval_test_two_ref_case(evidence.Report { ok: true, results: results }, Status.Failed)
+
+    let results: Vec<evidence.Verification> = [
+        node_eval_test_verification("e1", evidence.Status.Verified),
+        node_eval_test_verification("e2", evidence.Status.Verified),
+    ]
+    node_eval_test_two_ref_case(evidence.Report { ok: true, results: results }, Status.EvidenceCurrent)
+}
+
+priv fn node_eval_test_two_ref_case(report: evidence.Report, want: Status) {
+    let packet = node_eval_test_packet()
+    let node = node_eval_test_node("a")
+    node.evidence_ids = ["e1", "e2"]
+    let nodes: Vec<Node> = [node]
+    let binding = canonical_packet_binding(packet)
+    let env = node_eval_test_envelope(packet, binding, nodes)
+    let got = evaluate_envelope(env, packet, binding, report)
+    assert got.ok == (want is .EvidenceCurrent)
+    assert got.results.len() == 1
+    if got.results.len() == 1 {
+        assert got.results[0].status == want
+    }
+}
+
+test "evaluation blocks dependencies before checking own evidence" {
+    let packet = node_eval_test_packet()
+    let failed = node_eval_test_node("a-failed")
+    failed.evidence_ids = ["e2"]
+    let blocked = node_eval_test_node_with_deps("b-blocked", ["a-failed"])
+    blocked.evidence_ids = ["e2"]
+    let nodes: Vec<Node> = [
+        node_eval_test_node_with_deps("z-independent-child", ["y-independent"]),
+        node_eval_test_node_with_deps("d-join", ["a-failed", "c-current"]),
+        node_eval_test_node("c-current"),
+        blocked,
+        node_eval_test_node_with_deps("e-blocked-again", ["b-blocked"]),
+        node_eval_test_node("y-independent"),
+        failed,
+    ]
+    let binding = canonical_packet_binding(packet)
+    let env = node_eval_test_envelope(packet, binding, nodes)
+    let report = node_eval_test_verified_report(["e1"])
+    report.ok = false
+    report.results.push(node_eval_test_verification("e2", evidence.Status.Failed))
+    let got = evaluate_envelope(env, packet, binding, report)
+    assert !got.ok
+    assert got.results.len() == 7
+    if got.results.len() == 7 {
+        let want_ids: Vec<str> = [
+            "a-failed",
+            "b-blocked",
+            "c-current",
+            "d-join",
+            "e-blocked-again",
+            "y-independent",
+            "z-independent-child",
+        ]
+        let want_status: Vec<Status> = [
+            Status.Failed,
+            Status.Blocked,
+            Status.EvidenceCurrent,
+            Status.Blocked,
+            Status.Blocked,
+            Status.EvidenceCurrent,
+            Status.EvidenceCurrent,
+        ]
+        for i in 0..7 {
+            assert got.results[i].node_id == want_ids[i]
+            assert got.results[i].status == want_status[i]
+            if !(want_status[i] is .EvidenceCurrent) {
+                assert got.results[i].reason != ""
+            }
+        }
+    }
+}
+
+test "evaluation ignores unrelated failures and producer status" {
+    let packet = node_eval_test_packet()
+    let items = node_eval_test_evidence_items(packet)
+    items[0].verifier_status = "failed"
+    packet.evidence = .Some(items)
+    let binding = canonical_packet_binding(packet)
+    let env = node_eval_test_env_one(packet, binding)
+    let report = node_eval_test_verified_report(["e1"])
+    report.ok = false
+    report.failed_count = 100
+    report.results.push(node_eval_test_verification("e2", evidence.Status.Failed))
+    let got = evaluate_envelope(env, packet, binding, report)
+    assert got.ok
+    assert got.results.len() == 1
+    if got.results.len() == 1 {
+        assert got.results[0].status is .EvidenceCurrent
+    }
+}
+
+test "evaluation rejects an empty graph" {
+    let packet = node_eval_test_packet()
+    let binding = canonical_packet_binding(packet)
+    let nodes: Vec<Node> = []
+    let env = node_eval_test_envelope(packet, binding, nodes)
+    let err = try {
+        validate_envelope(env, packet, binding)?
+        ""
+    } catch {
+        fault.Failed { text } => text
+    }
+    assert err.contains("at least one node")
+}
+
+test "validation rejects invalid graphs" {
+    let packet = node_eval_test_packet()
+    let binding = canonical_packet_binding(packet)
+    let env = node_eval_test_env_two(packet, binding)
+    env.schema_version = ""
+    node_eval_test_reject_invalid(env, packet, binding, "schema_version")
+
+    let env = node_eval_test_env_two(packet, binding)
+    env.schema_version = "node-envelope-v2"
+    node_eval_test_reject_invalid(env, packet, binding, "schema_version")
+
+    let env = node_eval_test_env_two(packet, binding)
+    env.schema_version = "NODE-ENVELOPE-V1"
+    node_eval_test_reject_invalid(env, packet, binding, "schema_version")
+
+    let env = node_eval_test_env_two(packet, binding)
+    env.packet_id = "packet-2"
+    node_eval_test_reject_invalid(env, packet, binding, "packet_id")
+
+    let env = node_eval_test_env_two(packet, binding)
+    env.packet_id = "Packet-1"
+    node_eval_test_reject_invalid(env, packet, binding, "packet_id")
+
+    let env = node_eval_test_env_two(packet, binding)
+    env.nodes[1].node_id = "a"
+    node_eval_test_reject_invalid(env, packet, binding, "duplicate node_id")
+
+    let env = node_eval_test_env_two(packet, binding)
+    env.nodes[1].depends_on = ["a", "a"]
+    node_eval_test_reject_invalid(env, packet, binding, "duplicate depends_on")
+
+    let env = node_eval_test_env_two(packet, binding)
+    env.nodes[0].evidence_ids = ["e1", "e1"]
+    node_eval_test_reject_invalid(env, packet, binding, "duplicate evidence_ids")
+
+    let env = node_eval_test_env_two(packet, binding)
+    env.nodes[1].depends_on = ["missing"]
+    node_eval_test_reject_invalid(env, packet, binding, "missing dependency")
+
+    let env = node_eval_test_env_two(packet, binding)
+    env.nodes[1].depends_on = ["A"]
+    node_eval_test_reject_invalid(env, packet, binding, "missing dependency")
+
+    let env = node_eval_test_env_two(packet, binding)
+    env.nodes[0].evidence_ids = ["missing"]
+    node_eval_test_reject_invalid(env, packet, binding, "not present in packet")
+
+    let env = node_eval_test_env_two(packet, binding)
+    env.nodes[0].evidence_ids = ["E1"]
+    node_eval_test_reject_invalid(env, packet, binding, "not present in packet")
+
+    let env = node_eval_test_env_two(packet, binding)
+    env.nodes[0].depends_on = ["a"]
+    node_eval_test_reject_invalid(env, packet, binding, "self-dependency")
+
+    let env = node_eval_test_env_two(packet, binding)
+    env.nodes[0].depends_on = ["b"]
+    node_eval_test_reject_invalid(env, packet, binding, "cycle")
+
+    let env = node_eval_test_env_two(packet, binding)
+    env.nodes[0].depends_on = ["c"]
+    env.nodes.push(node_eval_test_node_with_deps("c", ["b"]))
+    node_eval_test_reject_invalid(env, packet, binding, "cycle")
+
+    let env = node_eval_test_env_two(packet, binding)
+    env.nodes.push(node_eval_test_node_with_deps("c", ["d"]))
+    env.nodes.push(node_eval_test_node_with_deps("d", ["c"]))
+    node_eval_test_reject_invalid(env, packet, binding, "cycle")
+
+    let env = node_eval_test_env_two(packet, binding)
+    env.nodes[1].verifier = "evidence.future"
+    node_eval_test_reject_invalid(env, packet, binding, "verifier")
+
+    let env = node_eval_test_env_two(packet, binding)
+    env.nodes[1].verifier = ""
+    node_eval_test_reject_invalid(env, packet, binding, "verifier")
+
+    let env = node_eval_test_env_two(packet, binding)
+    env.nodes[1].verifier = "Evidence.Current"
+    node_eval_test_reject_invalid(env, packet, binding, "verifier")
+
+    let env = node_eval_test_env_two(packet, binding)
+    env.nodes[1].verifier = "evidence.current "
+    node_eval_test_reject_invalid(env, packet, binding, "verifier")
+
+    let env = node_eval_test_env_two(packet, binding)
+    env.nodes = []
+    node_eval_test_reject_invalid(env, packet, binding, "at least one node")
+
+    let env = node_eval_test_env_two(packet, binding)
+    env.nodes[0].evidence_ids = []
+    node_eval_test_reject_invalid(env, packet, binding, "evidence_ids")
+}
+
+test "validation recomputes the packet binding" {
+    let packet = node_eval_test_packet()
+    let binding = canonical_packet_binding(packet)
+    let env = node_eval_test_env_one(packet, binding)
+    node_eval_test_validate_case(env, packet, binding, true)
+
+    let packet = node_eval_test_packet()
+    let binding = canonical_packet_binding(packet)
+    let env = node_eval_test_env_one(packet, binding)
+    packet.packet_hash = "changed"
+    node_eval_test_validate_case(env, packet, binding, true)
+
+    let packet = node_eval_test_packet()
+    let binding = canonical_packet_binding(packet)
+    let env = node_eval_test_env_one(packet, binding)
+    packet.packet_hash = ""
+    node_eval_test_validate_case(env, packet, binding, true)
+
+    let packet = node_eval_test_packet()
+    let binding = canonical_packet_binding(packet)
+    let env = node_eval_test_env_one(packet, binding)
+    binding = ""
+    node_eval_test_validate_case(env, packet, binding, false)
+
+    let packet = node_eval_test_packet()
+    let binding = canonical_packet_binding(packet)
+    let env = node_eval_test_env_one(packet, binding)
+    env.packet_binding_sha256 = ""
+    node_eval_test_validate_case(env, packet, binding, false)
+
+    let packet = node_eval_test_packet()
+    let binding = canonical_packet_binding(packet)
+    let env = node_eval_test_env_one(packet, binding)
+    binding = std.text.repeat("0", 64)
+    node_eval_test_validate_case(env, packet, binding, false)
+
+    let packet = node_eval_test_packet()
+    let binding = canonical_packet_binding(packet)
+    let env = node_eval_test_env_one(packet, binding)
+    env.packet_binding_sha256 = std.text.repeat("0", 64)
+    node_eval_test_validate_case(env, packet, binding, false)
+
+    let packet = node_eval_test_packet()
+    let binding = canonical_packet_binding(packet)
+    let env = node_eval_test_env_one(packet, binding)
+    let forged = std.text.repeat("0", 64)
+    binding = forged.clone()
+    env.packet_binding_sha256 = forged
+    node_eval_test_validate_case(env, packet, binding, false)
+
+    let packet = node_eval_test_packet()
+    let binding = canonical_packet_binding(packet)
+    let env = node_eval_test_env_one(packet, binding)
+    binding = packet.packet_hash.clone()
+    env.packet_binding_sha256 = binding.clone()
+    node_eval_test_validate_case(env, packet, binding, false)
+
+    let packet = node_eval_test_packet()
+    let binding = canonical_packet_binding(packet)
+    let env = node_eval_test_env_one(packet, binding)
+    binding = std.text.upper(binding)
+    env.packet_binding_sha256 = binding.clone()
+    node_eval_test_validate_case(env, packet, binding, false)
+
+    let packet = node_eval_test_packet()
+    let binding = canonical_packet_binding(packet)
+    let env = node_eval_test_env_one(packet, binding)
+    binding = "sha256:${binding}"
+    env.packet_binding_sha256 = binding.clone()
+    node_eval_test_validate_case(env, packet, binding, false)
+
+    let packet = node_eval_test_packet()
+    let binding = canonical_packet_binding(packet)
+    let env = node_eval_test_env_one(packet, binding)
+    binding = "${binding} "
+    env.packet_binding_sha256 = binding.clone()
+    node_eval_test_validate_case(env, packet, binding, false)
+
+    let packet = node_eval_test_packet()
+    let binding = canonical_packet_binding(packet)
+    let env = node_eval_test_env_one(packet, binding)
+    binding = std.text.repeat("g", 64)
+    env.packet_binding_sha256 = binding.clone()
+    node_eval_test_validate_case(env, packet, binding, false)
+
+    let packet = node_eval_test_packet()
+    let binding = canonical_packet_binding(packet)
+    let env = node_eval_test_env_one(packet, binding)
+    let items = node_eval_test_evidence_items(packet)
+    items[0].content_hash = "changed"
+    packet.evidence = .Some(items)
+    node_eval_test_validate_case(env, packet, binding, false)
+
+    let packet = node_eval_test_packet()
+    let binding = canonical_packet_binding(packet)
+    let env = node_eval_test_env_one(packet, binding)
+    let items = node_eval_test_evidence_items(packet)
+    items[0].verifier_status = "failed"
+    packet.evidence = .Some(items)
+    node_eval_test_validate_case(env, packet, binding, false)
+}
+
+test "validation rejects duplicate packet evidence ids" {
+    for index in 0..2 {
+        let packet = node_eval_test_packet()
+        let items = node_eval_test_evidence_items(packet)
+        let duplicate = items[index].clone()
+        duplicate.path = "different-source.go"
+        items.push(duplicate)
+        packet.evidence = .Some(items)
+        let binding = canonical_packet_binding(packet)
+        let env = node_eval_test_env_one(packet, binding)
+        let err = try {
+            validate_envelope(env, packet, binding)?
+            ""
+        } catch {
+            fault.Failed { text } => text
+        }
+        assert err.contains("duplicate packet evidence_id")
+        let got = evaluate_envelope(env, packet, binding, node_eval_test_verified_report(["e1", "e2"]))
+        assert !got.ok
+        assert got.results.len() == 0
+    }
+}
+
+test "validation accepts valid identifier syntax" {
+    let valid: Vec<str> = ["a", "Z", "0", "Ab9._-:z", std.text.repeat("a", 128)]
+    for id in valid {
+        assert node_eval_test_valid_identifier(id) == ""
+    }
+}
+
+test "validation rejects invalid identifier syntax" {
+    let invalid: Vec<str> = [
+        "",
+        std.text.repeat("a", 129),
+        ".a",
+        "_a",
+        "-a",
+        ":a",
+        " a",
+        "a ",
+        "a b",
+        "a/b",
+        "a\\b",
+        "a@",
+        "a\n",
+        "a\t",
+        "a\x00",
+        "é",
+        "aé",
+        "🦉",
+    ]
+    let fields: Vec<str> = [
+        "envelope_id",
+        "packet_id",
+        "node_id",
+        "depends_on",
+        "evidence_ids",
+        "packet evidence_id",
+    ]
+    for field in fields {
+        for id in invalid {
+            node_eval_test_invalid_identifier_case(field, id)
+        }
+    }
+}
+
+test "validation treats distinct ids case sensitively" {
+    let packet = node_eval_test_packet()
+    let items = node_eval_test_evidence_items(packet)
+    items[1].evidence_id = "E1"
+    packet.evidence = .Some(items)
+    let a = node_eval_test_node("a")
+    let upper = node_eval_test_node("A")
+    a.evidence_ids = ["e1", "E1"]
+    upper.evidence_ids = ["E1"]
+    let joined = node_eval_test_node_with_deps("join", ["a", "A"])
+    let nodes: Vec<Node> = [joined, a, upper]
+    let binding = canonical_packet_binding(packet)
+    let env = node_eval_test_envelope(packet, binding, nodes)
+    let err = try {
+        validate_envelope(env, packet, binding)?
+        ""
+    } catch {
+        fault.Failed { text } => text
+    }
+    assert err == ""
+    let got = evaluate_envelope(env, packet, binding, node_eval_test_verified_report(["e1", "E1"]))
+    assert got.ok
+    assert got.results.len() == 3
+    if got.results.len() == 3 {
+        let want: Vec<str> = ["A", "a", "join"]
+        for i in 0..3 {
+            assert got.results[i].node_id == want[i]
+        }
+    }
+}
+
+test "envelope limits hold through validation and evaluation" {
+    node_eval_test_limit_case(node_eval_test_limit_nodes(0, 1), false, "at least one node")
+    node_eval_test_limit_case(node_eval_test_limit_nodes(256, 1), true, "")
+    node_eval_test_limit_case(node_eval_test_limit_nodes(257, 1), false, "256")
+    node_eval_test_limit_case(node_eval_test_limit_with_deps(128, 1), true, "")
+    node_eval_test_limit_case(node_eval_test_limit_with_deps(129, 1), false, "128")
+    node_eval_test_limit_case(node_eval_test_limit_nodes(1, 128), true, "")
+    node_eval_test_limit_case(node_eval_test_limit_nodes(1, 129), false, "128")
+    node_eval_test_limit_case(node_eval_test_limit_with_deps(128, 128), true, "")
+    node_eval_test_limit_case(node_eval_test_limit_nodes(32, 128), true, "")
+    node_eval_test_limit_case(node_eval_test_limit_combined(false), true, "")
+    node_eval_test_limit_case(node_eval_test_limit_combined(true), false, "4096")
+}
+
+test "canonical binding matches the reference node bind command" {
+    let e1 = contract.Evidence {
+        evidence_id: "e1",
+        kind: "file",
+        path: "héllo/<one>.go",
+        commit: "abc123",
+        line_start: 1,
+        line_end: 2,
+        source: "repository",
+        content_hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        collected_at: "2026-09-05T00:00:00Z",
+        verifier_status: "verified",
+    }
+    let e2 = contract.Evidence {
+        evidence_id: "e2",
+        kind: "file",
+        path: "two.go",
+        commit: "abc123",
+        line_start: 3,
+        line_end: 4,
+        source: "repository",
+        content_hash: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        collected_at: "2026-09-05T00:00:00Z",
+        verifier_status: "verified",
+    }
+    let evidence: Vec<contract.Evidence> = [e1, e2]
+    let degradations: Vec<str> = ["limited <x> & 🦉"]
+    let p = contract.Packet {
+        packet_id: "packet-1",
+        schema_version: "v1",
+        repo_root: "/repo/<root>&",
+        head_commit: "abc123",
+        request_id: "request-1",
+        issued_at: "2026-09-05T00:00:00Z",
+        outcome: "partial",
+        freshness: contract.Freshness {
+            head_commit: "abc123",
+            head_anchor: "abc123",
+            status: " current ",
+            current: true,
+            is_current: true,
+            checked_at: "2026-09-05T00:00:01Z",
+        },
+        authorization: contract.Authorization { level: "autonomous", reason: "reviewed <ok> & ✓" },
+        budget: contract.Budget { max_evidence: 128, used_evidence: 2, max_bytes: 1024, used_bytes: 10 },
+        evidence: .Some(evidence),
+        degradations: .Some(degradations),
+        provenance: contract.Provenance {
+            collector: "collector ✓",
+            tool: "tool<x>",
+            version: "1",
+            tool_version: "1.2",
+        },
+        packet_hash: "untrusted-producer-hash",
+    }
+    assert canonical_packet_binding(p) == "bd7adaac95320f0af560f80c4afc3056f8799c17d2452e4f9791b3d0cd045006"
+
+    let e1 = contract.Evidence {
+        evidence_id: "e1",
+        kind: "file",
+        path: "one.go",
+        commit: "abc",
+        line_start: 1,
+        line_end: 1,
+        source: "repository",
+        content_hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        collected_at: "2026-09-05T00:00:00Z",
+        verifier_status: "verified",
+    }
+    let evidence: Vec<contract.Evidence> = [e1]
+    let degradations: Vec<str> = []
+    let p = contract.Packet {
+        packet_id: "p2",
+        schema_version: "v1",
+        repo_root: "/repo",
+        head_commit: "abc",
+        request_id: "r2",
+        issued_at: "2026-09-05T00:00:00Z",
+        outcome: "complete",
+        freshness: contract.Freshness { head_commit: "abc", status: "current" },
+        authorization: contract.Authorization { level: "human" },
+        budget: contract.Budget { max_evidence: 1, used_evidence: 0, max_bytes: 10, used_bytes: 0 },
+        evidence: .Some(evidence),
+        degradations: .Some(degradations),
+        provenance: contract.Provenance { collector: "c" },
+        packet_hash: "hash2",
+    }
+    assert canonical_packet_binding(p) == "add1bc7aff2efd357422aab2f7ea049c1870d4a26f90072dfe5cbcd7cbba44d9"
+
+    let empty_evidence: Vec<contract.Evidence> = []
+    let degradations: Vec<str> = ["degraded"]
+    let p = contract.Packet {
+        packet_id: "p3",
+        schema_version: "v1",
+        repo_root: "/tmp/r",
+        head_commit: "abc",
+        request_id: "r3",
+        issued_at: "2026-09-05T00:00:00Z",
+        outcome: "budget_exhausted",
+        freshness: contract.Freshness { status: "stale" },
+        authorization: contract.Authorization { level: "human" },
+        budget: contract.Budget { max_evidence: 0, used_evidence: 0, max_bytes: 1, used_bytes: 0 },
+        evidence: .Some(empty_evidence),
+        degradations: .Some(degradations),
+        provenance: contract.Provenance { tool: "tool" },
+        packet_hash: "hash3",
+    }
+    assert canonical_packet_binding(p) == "81179acbb1bf12798249eb92598f664c78386e614c35fcc8352d99aaf4678c68"
+
+    let e = contract.Evidence {
+        evidence_id: "ev-1",
+        kind: "span<kind>",
+        path: "résumé/🦉.txt",
+        commit: "h",
+        line_start: 1,
+        line_end: 3,
+        source: "line\nbreak\tand\\slash",
+        content_hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        collected_at: "2026-09-05T00:00:00Z",
+        verifier_status: "unverified",
+    }
+    let evidence: Vec<contract.Evidence> = [e]
+    let degradations: Vec<str> = ["a < b & c > d", "日本語"]
+    let p = contract.Packet {
+        packet_id: "p4",
+        schema_version: "v1",
+        repo_root: "/repo/日本語/🦉",
+        head_commit: "h",
+        request_id: "r4",
+        issued_at: "2026-09-05T00:00:00Z",
+        outcome: "partial",
+        freshness: contract.Freshness { head_commit: "h", status: "stale" },
+        authorization: contract.Authorization { level: "supervisor", reason: "a\"b\\c<d>&e" },
+        budget: contract.Budget { max_evidence: 2, used_evidence: 1, max_bytes: 100, used_bytes: 5 },
+        evidence: .Some(evidence),
+        degradations: .Some(degradations),
+        provenance: contract.Provenance {
+            collector: "c<1>",
+            tool: "t&2",
+            version: "v3",
+            tool_version: "v4",
+        },
+        packet_hash: "hash<4>&é",
+    }
+    assert canonical_packet_binding(p) == "8506f2ba2fa7e0309afff32eb610223cab5e1d64389233c17b9627ca64bae67a"
+
+    let e2 = contract.Evidence {
+        evidence_id: "e2",
+        kind: "file",
+        path: "two.go",
+        commit: "deadbeef",
+        line_start: 5,
+        line_end: 9,
+        source: "repository",
+        content_hash: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        collected_at: "2026-09-05T00:00:00Z",
+        verifier_status: "verified",
+    }
+    let e1 = contract.Evidence {
+        evidence_id: "e1",
+        kind: "file",
+        path: "un.go",
+        commit: "deadbeef",
+        line_start: 1,
+        line_end: 2,
+        source: "repository",
+        content_hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        collected_at: "2026-09-05T00:00:00Z",
+        verifier_status: "verified",
+    }
+    let evidence: Vec<contract.Evidence> = [e2, e1]
+    let degradations: Vec<str> = []
+    let p = contract.Packet {
+        packet_id: "p5",
+        schema_version: "v1",
+        repo_root: "/repo//x",
+        head_commit: "deadbeef",
+        request_id: "r5",
+        issued_at: "2026-09-05T00:00:00Z",
+        outcome: "complete",
+        freshness: contract.Freshness {
+            head_anchor: "deadbeef",
+            status: "fresh",
+            is_current: true,
+        },
+        authorization: contract.Authorization { level: "autonomous", reason: "" },
+        budget: contract.Budget { max_evidence: 10, used_evidence: 2, max_bytes: 1000, used_bytes: 100 },
+        evidence: .Some(evidence),
+        degradations: .Some(degradations),
+        provenance: contract.Provenance { tool_version: "only" },
+        packet_hash: "hash5",
+    }
+    assert canonical_packet_binding(p) == "559e406e9987f25ea1913f24892a68ed0b20b84b802dbfe4cfcd2e4077d61719"
+}
+
+test "status text matches wire values" {
+    assert Status.EvidenceCurrent.text() == "evidence_current"
+    assert Status.Failed.text() == "failed"
+    assert Status.Blocked.text() == "blocked"
+}

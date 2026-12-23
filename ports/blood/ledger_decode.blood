@@ -1,0 +1,285 @@
+// JSON record decoding and structural validation for ledger lines.
+namespace ledger
+
+/// The deepest nesting Go's JSON scanner accepts.
+priv const LEDGER_DECODE_MAX_DEPTH: u64 = 10_000
+
+/// An object or array that is still open. Arrays leave `seen` empty.
+priv struct LedgerDecodeFrame {
+    is_object: bool
+    seen: Set<str>
+}
+
+priv fn ledger_decode_record(data: [u8]) -> Record fails { fault.Failed } {
+    ledger_decode_check_document(data)?
+    ledger_decode_check_depth(data)?
+    let decoder = gojson.Decoder.new(data)
+    ledger_decode_fields(mut decoder)?
+}
+
+// The reference's first pass: exact field names, no duplicates, nothing after the record.
+priv fn ledger_decode_check_document(data: [u8]) fails { fault.Failed } {
+    let decoder = gojson.Decoder.new(data)
+    let opened = try {
+        ledger_decode_opens(mut decoder, '{')?
+    } catch {
+        fault.Failed { text } => fail fault.Failed { text: "malformed JSON: $text" }
+    }
+    if !opened {
+        fail fault.Failed { text: "record must be a JSON object" }
+    }
+    try {
+        ledger_decode_check_object(mut decoder, ledger_decode_record_fields())?
+    } catch {
+        fault.Failed { text } => fail fault.Failed { text: "malformed JSON: $text" }
+    }
+    if !decoder.at_end() {
+        fail fault.Failed { text: ledger_decode_trailing_text(mut decoder) }
+    }
+}
+
+priv fn ledger_decode_opens(mut decoder: gojson.Decoder, delim: u8) -> bool fails { fault.Failed } {
+    match decoder.token()? {
+        .Open(c) => c == delim,
+        _ => false,
+    }
+}
+
+priv fn ledger_decode_check_object(mut decoder: gojson.Decoder, allowed: Vec<str>) fails { fault.Failed } {
+    let seen = Set.new<str>()
+    while decoder.more() {
+        let key = ledger_decode_key(mut decoder)?
+        ledger_decode_check_repeat(mut seen, key)?
+        if !allowed.contains(key) {
+            if ledger_decode_folded_field(key, allowed) is .Some(name) {
+                fail fault.Failed {
+                    text: "non-canonical JSON field ${gotext.quote(key)}; use ${gotext.quote(name)}"
+                }
+            }
+            fail fault.Failed { text: "unknown JSON field ${gotext.quote(key)}" }
+        }
+        if key == "node_results" {
+            ledger_decode_check_node_results(mut decoder)?
+        } else {
+            ledger_decode_check_value(mut decoder)?
+        }
+    }
+    let _ = decoder.token()?
+}
+
+priv fn ledger_decode_check_node_results(mut decoder: gojson.Decoder) fails { fault.Failed } {
+    if !ledger_decode_opens(mut decoder, '[')? {
+        fail fault.Failed { text: "node_results must be an array" }
+    }
+    while decoder.more() {
+        if !ledger_decode_opens(mut decoder, '{')? {
+            fail fault.Failed { text: "node result must be a JSON object" }
+        }
+        ledger_decode_check_object(mut decoder, ["node_id", "status", "reason"])?
+    }
+    let _ = decoder.token()?
+}
+
+// A loop, not recursion: one untrusted line can nest deeper than the stack allows.
+priv fn ledger_decode_check_value(mut decoder: gojson.Decoder) fails { fault.Failed } {
+    let frames: Vec<LedgerDecodeFrame> = []
+    loop {
+        let depth = frames.len()
+        if depth > 0 && frames[depth - 1].is_object && decoder.more() {
+            let key = ledger_decode_key(mut decoder)?
+            ledger_decode_check_repeat(mut frames[depth - 1].seen, key)?
+        }
+        match decoder.token()? {
+            .Open(c) => frames.push(LedgerDecodeFrame { is_object: c == '{', seen: Set.new<str>() }),
+            .Close(_) => frames.truncate(depth - 1),
+            _ => {}
+        }
+        if frames.len() == 0 {
+            return
+        }
+    }
+}
+
+priv fn ledger_decode_key(mut decoder: gojson.Decoder) -> str fails { fault.Failed } {
+    match decoder.token()? {
+        .Text(text) => text,
+        _ => fail fault.Failed { text: "object key is not a string" }
+    }
+}
+
+priv fn ledger_decode_check_repeat(mut seen: Set<str>, key: str) fails { fault.Failed } {
+    if !seen.insert(key.clone()) {
+        fail fault.Failed { text: "duplicate JSON field ${gotext.quote(key)}" }
+    }
+}
+
+priv fn ledger_decode_folded_field(key: str, allowed: Vec<str>) -> Option<str> {
+    for name in allowed {
+        if gotext.equal_fold_ascii(key, name) {
+            return .Some(name.clone())
+        }
+    }
+    .None
+}
+
+priv fn ledger_decode_record_fields() -> Vec<str> {
+    [
+        "schema_version",
+        "seq",
+        "prev_record_hash",
+        "record_hash",
+        "envelope_sha256",
+        "packet_binding_sha256",
+        "ownscout_version",
+        "node_results",
+    ]
+}
+
+// The reference reads what follows a record as one raw value, so a syntax error in it is named.
+priv fn ledger_decode_trailing_text(mut decoder: gojson.Decoder) -> str {
+    decoder.use_number()
+    try {
+        ledger_decode_skip_value(mut decoder)?
+        "trailing data"
+    } catch {
+        fault.Failed { text } => if text == "EOF" {
+            "trailing data: unexpected EOF"
+        } else if text.ends_with("'") {
+            // The token reader gives no context for a bad first key; the raw reader does.
+            "trailing data: $text looking for beginning of object key string"
+        } else {
+            "trailing data: $text"
+        }
+    }
+}
+
+// The reference's second pass scans the whole record before it looks at any type.
+priv fn ledger_decode_check_depth(data: [u8]) fails { fault.Failed } {
+    let decoder = gojson.Decoder.new(data)
+    try {
+        ledger_decode_skip_value(mut decoder)?
+    } catch {
+        fault.Failed { text } => fail fault.Failed { text: "malformed record: $text" }
+    }
+}
+
+priv fn ledger_decode_skip_value(mut decoder: gojson.Decoder) fails { fault.Failed } {
+    let depth: u64 = 0
+    loop {
+        match decoder.token()? {
+            .Open(c) => {
+                depth += 1
+                if depth > LEDGER_DECODE_MAX_DEPTH {
+                    fail fault.Failed {
+                        text: "invalid character ${gotext.quote_rune(c.to_u32())} exceeded max depth"
+                    }
+                }
+            }
+            .Close(_) => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            return
+        }
+    }
+}
+
+// The first pass has proved the shape: known keys, and `node_results` an array of objects.
+priv fn ledger_decode_fields(mut decoder: gojson.Decoder) -> Record fails { fault.Failed } {
+    let record = Record {}
+    let _ = decoder.token()?
+    while decoder.more() {
+        let key = ledger_decode_key(mut decoder)?
+        let value = decoder.token()?
+        if key == "schema_version" {
+            record.schema_version = ledger_decode_string(value, "Record.schema_version")?
+        } else if key == "seq" {
+            record.seq = ledger_decode_seq(value)?
+        } else if key == "prev_record_hash" {
+            record.prev_record_hash = ledger_decode_string(value, "Record.prev_record_hash")?
+        } else if key == "record_hash" {
+            record.record_hash = ledger_decode_string(value, "Record.record_hash")?
+        } else if key == "envelope_sha256" {
+            record.envelope_sha256 = ledger_decode_string(value, "Record.envelope_sha256")?
+        } else if key == "packet_binding_sha256" {
+            record.packet_binding_sha256 = ledger_decode_string(value, "Record.packet_binding_sha256")?
+        } else if key == "ownscout_version" {
+            record.ownscout_version = ledger_decode_string(value, "Record.ownscout_version")?
+        } else {
+            while decoder.more() {
+                record.node_results.push(ledger_decode_node_result(mut decoder)?)
+            }
+            let _ = decoder.token()?
+        }
+    }
+    record
+}
+
+priv fn ledger_decode_node_result(mut decoder: gojson.Decoder) -> NodeResult fails { fault.Failed } {
+    let result = NodeResult {}
+    let _ = decoder.token()?
+    while decoder.more() {
+        let key = ledger_decode_key(mut decoder)?
+        let value = decoder.token()?
+        let text = ledger_decode_string(value, "NodeResult.node_results.$key")?
+        if key == "node_id" {
+            result.node_id = text
+        } else if key == "status" {
+            result.status = text
+        } else {
+            result.reason = text
+        }
+    }
+    let _ = decoder.token()?
+    result
+}
+
+priv fn ledger_decode_string(value: gojson.Token, path: str) -> str fails { fault.Failed } {
+    match value {
+        .Text(text) => text.clone(),
+        .Null => "",
+        _ => fail ledger_decode_type_error(ledger_decode_kind(value), path, "string"),
+    }
+}
+
+priv fn ledger_decode_seq(value: gojson.Token) -> u64 fails { fault.Failed } {
+    match value {
+        .Number(text) => match ledger_decode_parse_u64(text) {
+            .Some(seq) => seq,
+            .None => fail ledger_decode_type_error("number $text", "Record.seq", "uint64"),
+        }
+        .Null => 0,
+        _ => fail ledger_decode_type_error(ledger_decode_kind(value), "Record.seq", "uint64"),
+    }
+}
+
+priv fn ledger_decode_type_error(found: str, path: str, wanted: str) -> fault.Failed {
+    fault.Failed {
+        text: "malformed record: json: cannot unmarshal $found into Go struct field $path of type $wanted"
+    }
+}
+
+priv fn ledger_decode_kind(value: gojson.Token) -> str {
+    match value {
+        .Open(c) => if c == '{' { "object" } else { "array" }
+        .Number(_) => "number",
+        .Bool(_) => "bool",
+        _ => "string",
+    }
+}
+
+priv fn ledger_decode_parse_u64(text: str) -> Option<u64> {
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        let digit = (c - '0').to_u64()
+        if value > (std.u64.MAX - digit) / 10 {
+            return .None
+        }
+        value = value * 10 + digit
+    }
+    .Some(value)
+}

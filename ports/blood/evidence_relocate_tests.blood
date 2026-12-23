@@ -1,0 +1,116 @@
+// Tests for anchor relocation and its diagnostic clauses.
+namespace evidence
+
+priv fn relocate_test_case(
+    data: [u8],
+    cite_start: i64,
+    cite_end: i64,
+    from_start: u64,
+    from_end: u64,
+    want_found: bool,
+    want_start: u64,
+    want_end: u64,
+    want_shift: i64,
+    want_exhaustive: bool,
+) {
+    let starts = line_starts(data)
+    let total = count_lines(data)
+    let expected = if from_start > 0 && from_end <= total {
+        window_hash(data, starts, from_start, from_end)
+    } else {
+        "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+    let outcome = relocate_resolve(data, starts, total, cite_start, cite_end, expected)
+    match outcome {
+        .Moved { line_start, line_end, shift } => {
+            assert want_found
+            assert line_start == want_start
+            assert line_end == want_end
+            assert shift == want_shift
+            assert window_hash(data, starts, line_start, line_end) == expected
+        },
+        .Absent => {
+            assert !want_found
+            assert want_exhaustive
+        },
+        .BudgetSpent => {
+            assert !want_found
+            assert !want_exhaustive
+        },
+    }
+}
+
+test "resolve anchor locates shifted and absent windows" {
+    let ten = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n"
+    relocate_test_case(ten, 2, 3, 5, 6, true, 5, 6, 3, false)
+    relocate_test_case(ten, 3, 4, 1, 2, true, 1, 2, -2, false)
+    relocate_test_case(ten, 9, 9, 4, 4, true, 4, 4, -5, false)
+    relocate_test_case(ten, 1, 2, 0, 0, false, 0, 0, 0, true)
+    relocate_test_case("a\nb\nc\n", 9000, 9001, 1, 2, true, 1, 2, -8999, false)
+    relocate_test_case(ten, 0, 1, 1, 2, true, 1, 2, 1, false)
+    relocate_test_case("same\nx\nsame\n", 2, 2, 1, 1, true, 1, 1, -1, false)
+    relocate_test_case("a\nb\n", 1, 5, 1, 5, false, 0, 0, 0, true)
+}
+
+test "resolve anchor stops on byte budget" {
+    let line = std.text.repeat("x", 63)
+    line.push("\n")
+    let data = std.bytes.of_str(std.text.repeat(line, 40000))
+    let starts = line_starts(data)
+    let total = count_lines(data)
+    let zeros = "0000000000000000000000000000000000000000000000000000000000000000"
+    let outcome = relocate_resolve(data, starts, total, 20000, 20019, zeros)
+    assert outcome is .BudgetSpent
+    assert relocation_clause(data, total, 20000, 20019, zeros) ==
+        "; relocation search stopped after its byte budget"
+}
+
+test "relocation clause reports move, absence and reversed range" {
+    let data: [u8] = b"alpha\nbeta\ngamma\ndelta\n"
+    let starts = line_starts(data)
+    let total = count_lines(data)
+    let zeros = "0000000000000000000000000000000000000000000000000000000000000000"
+
+    let found = relocation_clause(data, total, 1, 2, window_hash(data, starts, 3, 4))
+    assert found == "; content relocates to lines 3-4 (shift +2; nearest matching window)"
+
+    let exhaustive = relocation_clause(data, total, 1, 2, zeros)
+    assert exhaustive == "; content not found elsewhere in this file"
+
+    let reversed = relocation_clause(data, total, 2, 1, zeros)
+    assert reversed == ""
+}
+
+// Expected clauses were checked against `ownscout evidence verify --relocate`
+// for the reachable positive extremes and against Go's wrapping int arithmetic
+// for the negative and overflowing pairs.
+test "relocation clause guards extreme line numbers" {
+    let data: [u8] = b"alpha\nbeta\ngamma\ndelta\n"
+    let starts = line_starts(data)
+    let total = count_lines(data)
+    let zeros = "0000000000000000000000000000000000000000000000000000000000000000"
+    let line4 = window_hash(data, starts, 4, 4)
+    let max = std.i64.MAX
+    let min = std.i64.MIN
+
+    let absent = "; content not found elsewhere in this file"
+
+    assert relocation_clause(data, total, 1, max, zeros) == absent
+    assert relocation_clause(data, total, max, max, zeros) == absent
+    assert relocation_clause(data, total, max, max, line4) ==
+        "; content relocates to lines 4-4 (shift -9223372036854775803; nearest matching window)"
+    assert relocation_clause(data, total, min, min, zeros) == absent
+    assert relocation_clause(data, total, min, min, line4) ==
+        "; content relocates to lines 4-4 (shift -9223372036854775804; nearest matching window)"
+    assert relocation_clause(data, total, min, max, zeros) == ""
+    assert relocation_clause(data, total, max, min, zeros) == absent
+    assert relocation_clause(data, total, 1, 0, zeros) == ""
+    assert relocation_clause(data, total, 2, 1, zeros) == ""
+    assert relocation_clause(data, total, 0, 1, zeros) == absent
+    assert relocation_clause(data, total, -1, -1, line4) ==
+        "; content relocates to lines 4-4 (shift +5; nearest matching window)"
+    assert relocation_clause(data, total, -5, -4, line4) == absent
+    assert relocation_clause(data, total, max - 1, max, zeros) == absent
+    assert relocation_clause(data, std.u64.MAX, 1, 2, zeros) == absent
+    assert relocation_clause(b"", 0, 1, 1, zeros) == absent
+}

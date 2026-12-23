@@ -1,0 +1,525 @@
+// Go encoding/json Decoder.Token and Decoder.More over an in-memory byte slice.
+namespace gojson
+
+/// One JSON token: a delimiter, string, number, boolean or null.
+pub enum Token {
+    Open(u8)
+    Close(u8)
+    Text(str)
+    Number(str)
+    Bool(bool)
+    Null
+}
+
+/// A Go-compatible streaming JSON decoder over a copied byte slice.
+pub struct Decoder {
+    data: Vec<u8>
+    pos: u64
+    state: DecState
+    stack: Vec<DecState>
+    keep_numbers: bool
+}
+
+@derive(Copy, Eq)
+priv enum DecState {
+    TopValue
+    ArrayStart
+    ArrayValue
+    ArrayComma
+    ObjectStart
+    ObjectKey
+    ObjectColon
+    ObjectValue
+    ObjectComma
+}
+
+/// Builds a decoder that owns a copy of `data`.
+pub fn Decoder.new(data: [u8]) -> Decoder {
+    Decoder {
+        data: std.slice.to_vec(data),
+        pos: 0,
+        state: DecState.TopValue,
+        stack: [],
+        keep_numbers: false,
+    }
+}
+
+/// Accepts numbers too large for an `f64`, like Go's `Decoder.UseNumber`.
+pub fn Decoder.use_number(mut d: Decoder) {
+    d.keep_numbers = true
+}
+
+/// Returns the next token, eliding commas and colons as Go does.
+pub fn Decoder.token(mut d: Decoder) -> Token fails { fault.Failed } {
+    loop {
+        let ch = match d.peek() {
+            .Some(v) => v,
+            .None => { fail fault.Failed { text: "EOF" } }
+        }
+        if ch == '[' {
+            if !jr_value_allowed(d.state) {
+                fail fault.Failed { text: jr_token_message(d.data.view_of(), d.pos, d.state) }
+            }
+            d.pos += 1
+            let prev = d.state
+            d.stack.push(prev)
+            d.state = .ArrayStart
+            return Token.Open('[')
+        }
+        if ch == ']' {
+            if d.state == .ArrayStart || d.state == .ArrayComma {
+                d.pos += 1
+                let outer: DecState = d.stack.pop() ?? .TopValue
+                d.state = outer
+                jr_value_end(mut d)
+                return Token.Close(']')
+            }
+            fail fault.Failed { text: jr_token_message(d.data.view_of(), d.pos, d.state) }
+        }
+        if ch == '{' {
+            if !jr_value_allowed(d.state) {
+                fail fault.Failed { text: jr_token_message(d.data.view_of(), d.pos, d.state) }
+            }
+            d.pos += 1
+            let prev = d.state
+            d.stack.push(prev)
+            d.state = .ObjectStart
+            return Token.Open('{')
+        }
+        if ch == '}' {
+            if d.state == .ObjectStart || d.state == .ObjectComma {
+                d.pos += 1
+                let outer: DecState = d.stack.pop() ?? .TopValue
+                d.state = outer
+                jr_value_end(mut d)
+                return Token.Close('}')
+            }
+            fail fault.Failed { text: jr_token_message(d.data.view_of(), d.pos, d.state) }
+        }
+        if ch == ':' {
+            if d.state != .ObjectColon {
+                fail fault.Failed { text: jr_token_message(d.data.view_of(), d.pos, d.state) }
+            }
+            d.pos += 1
+            d.state = .ObjectValue
+            continue
+        }
+        if ch == ',' {
+            if d.state == .ArrayComma {
+                d.pos += 1
+                d.state = .ArrayValue
+                continue
+            }
+            if d.state == .ObjectComma {
+                d.pos += 1
+                d.state = .ObjectKey
+                continue
+            }
+            fail fault.Failed { text: jr_token_message(d.data.view_of(), d.pos, d.state) }
+        }
+        if ch == '"' && (d.state == .ObjectStart || d.state == .ObjectKey) {
+            let (text, end) = jr_parse_string(d.data.view_of(), d.pos)?
+            d.pos = end
+            d.state = .ObjectColon
+            return Token.Text(text)
+        }
+        if !jr_value_allowed(d.state) {
+            fail fault.Failed { text: jr_token_message(d.data.view_of(), d.pos, d.state) }
+        }
+        let start = d.pos
+        if ch == '"' {
+            let (text, end) = jr_parse_string(d.data.view_of(), start)?
+            d.pos = end
+            jr_value_end(mut d)
+            return Token.Text(text)
+        }
+        if ch == 't' {
+            let end = jr_parse_literal(d.data.view_of(), start, b"true", 't')?
+            d.pos = end
+            jr_value_end(mut d)
+            return Token.Bool(true)
+        }
+        if ch == 'f' {
+            let end = jr_parse_literal(d.data.view_of(), start, b"false", 'f')?
+            d.pos = end
+            jr_value_end(mut d)
+            return Token.Bool(false)
+        }
+        if ch == 'n' {
+            let end = jr_parse_literal(d.data.view_of(), start, b"null", 'n')?
+            d.pos = end
+            jr_value_end(mut d)
+            return Token.Null
+        }
+        if ch == '-' || jr_is_digit(ch) {
+            let (text, end) = jr_parse_number(d.data.view_of(), start)?
+            if !d.keep_numbers && jr_overflows(text) {
+                fail fault.Failed { text: "json: cannot unmarshal number $text into Go value of type float64" }
+            }
+            d.pos = end
+            jr_value_end(mut d)
+            return Token.Number(text)
+        }
+        fail fault.Failed { text: jr_invalid_text(d.data.view_of(), start, " looking for beginning of value") }
+    }
+}
+
+/// Reports whether the open array or object has another element.
+pub fn Decoder.more(mut d: Decoder) -> bool {
+    match d.peek() {
+        .Some(c) => c != ']' && c != '}',
+        .None => false,
+    }
+}
+
+/// Reports whether only JSON white space remains in the input.
+pub fn Decoder.at_end(mut d: Decoder) -> bool {
+    match d.peek() {
+        .None => true,
+        .Some(_) => false,
+    }
+}
+
+priv fn Decoder.peek(mut d: Decoder) -> Option<u8> {
+    let i = d.pos
+    while i < d.data.len() {
+        let c = d.data[i]
+        if jr_is_space(c) {
+            i += 1
+        } else {
+            d.pos = i
+            return .Some(c)
+        }
+    }
+    return .None
+}
+
+priv fn jr_value_allowed(state: DecState) -> bool {
+    match state {
+        .TopValue | .ArrayStart | .ArrayValue | .ObjectValue => true,
+        _ => false,
+    }
+}
+
+priv fn jr_value_end(mut d: Decoder) {
+    match d.state {
+        .ArrayStart | .ArrayValue => d.state = .ArrayComma,
+        .ObjectValue => d.state = .ObjectComma,
+        _ => {}
+    }
+}
+
+priv fn jr_is_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+priv fn jr_is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn jr_is_cont(c: u8) -> bool {
+    c >= 0x80 && c <= 0xbf
+}
+
+priv fn jr_is_hex(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+priv fn jr_hex(c: u8) -> u32 {
+    if c >= '0' && c <= '9' {
+        (c - '0').to_u32()
+    } else if c >= 'a' && c <= 'f' {
+        (c - 'a').to_u32() + 10
+    } else {
+        (c - 'A').to_u32() + 10
+    }
+}
+
+priv fn jr_invalid_text(data: [u8], at: u64, context: str) -> str {
+    "invalid character ${gotext.quote_byte_at(data, at)}$context"
+}
+
+priv fn jr_token_message(data: [u8], at: u64, state: DecState) -> str {
+    jr_invalid_text(data, at, jr_token_context(state))
+}
+
+priv fn jr_token_context(state: DecState) -> str {
+    match state {
+        .TopValue | .ArrayStart | .ArrayValue | .ObjectValue => " looking for beginning of value",
+        .ArrayComma => " after array element",
+        .ObjectKey => " looking for beginning of object key string",
+        .ObjectColon => " after object key",
+        .ObjectComma => " after object key:value pair",
+        .ObjectStart => "",
+    }
+}
+
+priv fn jr_literal_context(which: u8, k: u64) -> str {
+    if which == 't' {
+        if k == 1 { return " in literal true (expecting 'r')" }
+        if k == 2 { return " in literal true (expecting 'u')" }
+        return " in literal true (expecting 'e')"
+    }
+    if which == 'f' {
+        if k == 1 { return " in literal false (expecting 'a')" }
+        if k == 2 { return " in literal false (expecting 'l')" }
+        if k == 3 { return " in literal false (expecting 's')" }
+        return " in literal false (expecting 'e')"
+    }
+    if k == 1 { return " in literal null (expecting 'u')" }
+    " in literal null (expecting 'l')"
+}
+
+priv fn jr_parse_literal(data: [u8], start: u64, word: [u8], which: u8) -> u64 fails { fault.Failed } {
+    let k: u64 = 1
+    while k < word.len() {
+        let at = start + k
+        if at >= data.len() {
+            fail fault.Failed { text: "unexpected EOF" }
+        }
+        if data[at] != word[k] {
+            fail fault.Failed { text: jr_invalid_text(data, at, jr_literal_context(which, k)) }
+        }
+        k += 1
+    }
+    start + word.len()
+}
+
+priv fn jr_parse_number(data: [u8], start: u64) -> (str, u64) fails { fault.Failed } {
+    let i = start
+    let n = data.len()
+    let first = data[i]
+    if first == '-' {
+        i += 1
+        if i >= n {
+            fail fault.Failed { text: "unexpected EOF" }
+        }
+        let c = data[i]
+        if c == '0' {
+            i += 1
+        } else if c >= '1' && c <= '9' {
+            i += 1
+            while i < n && jr_is_digit(data[i]) {
+                i += 1
+            }
+        } else {
+            fail fault.Failed { text: jr_invalid_text(data, i, " in numeric literal") }
+        }
+    } else if first == '0' {
+        i += 1
+    } else {
+        i += 1
+        while i < n && jr_is_digit(data[i]) {
+            i += 1
+        }
+    }
+    if i < n && data[i] == '.' {
+        i += 1
+        if i >= n {
+            fail fault.Failed { text: "unexpected EOF" }
+        }
+        if !jr_is_digit(data[i]) {
+            fail fault.Failed { text: jr_invalid_text(data, i, " after decimal point in numeric literal") }
+        }
+        i += 1
+        while i < n && jr_is_digit(data[i]) {
+            i += 1
+        }
+    }
+    if i < n && (data[i] == 'e' || data[i] == 'E') {
+        i += 1
+        if i < n && (data[i] == '+' || data[i] == '-') {
+            i += 1
+        }
+        if i >= n {
+            fail fault.Failed { text: "unexpected EOF" }
+        }
+        if !jr_is_digit(data[i]) {
+            fail fault.Failed { text: jr_invalid_text(data, i, " in exponent of numeric literal") }
+        }
+        i += 1
+        while i < n && jr_is_digit(data[i]) {
+            i += 1
+        }
+    }
+    let text = std.text.from_utf8_lossy(data[start..i])
+    (text, i)
+}
+
+priv fn jr_overflows(number: str) -> bool {
+    try { std.f64.is_infinite(std.num.parse_f64(number)?) } catch { std.Malformed { .. } => true }
+}
+
+priv fn jr_decode_utf8(data: [u8], at: u64) -> (u32, u64) {
+    let n = data.len()
+    let b0 = data[at]
+    if b0 < 0x80 {
+        return (b0.to_u32(), 1)
+    }
+    if b0 >= 0xc2 && b0 <= 0xdf {
+        if at + 1 < n && jr_is_cont(data[at + 1]) {
+            let cp = ((b0 & 0x1f).to_u32() << 6) | (data[at + 1] & 0x3f).to_u32()
+            return (cp, 2)
+        }
+        return (0xfffd, 1)
+    }
+    if b0 >= 0xe0 && b0 <= 0xef {
+        if at + 2 < n {
+            let b1 = data[at + 1]
+            let b2 = data[at + 2]
+            let ok1 = if b0 == 0xe0 {
+                b1 >= 0xa0 && b1 <= 0xbf
+            } else if b0 == 0xed {
+                b1 >= 0x80 && b1 <= 0x9f
+            } else {
+                jr_is_cont(b1)
+            }
+            if ok1 && jr_is_cont(b2) {
+                let cp = ((b0 & 0x0f).to_u32() << 12)
+                    | ((b1 & 0x3f).to_u32() << 6)
+                    | (b2 & 0x3f).to_u32()
+                return (cp, 3)
+            }
+        }
+        return (0xfffd, 1)
+    }
+    if b0 >= 0xf0 && b0 <= 0xf4 {
+        if at + 3 < n {
+            let b1 = data[at + 1]
+            let b2 = data[at + 2]
+            let b3 = data[at + 3]
+            let ok1 = if b0 == 0xf0 {
+                b1 >= 0x90 && b1 <= 0xbf
+            } else if b0 == 0xf4 {
+                b1 >= 0x80 && b1 <= 0x8f
+            } else {
+                jr_is_cont(b1)
+            }
+            if ok1 && jr_is_cont(b2) && jr_is_cont(b3) {
+                let cp = ((b0 & 0x07).to_u32() << 18)
+                    | ((b1 & 0x3f).to_u32() << 12)
+                    | ((b2 & 0x3f).to_u32() << 6)
+                    | (b3 & 0x3f).to_u32()
+                return (cp, 4)
+            }
+        }
+        return (0xfffd, 1)
+    }
+    (0xfffd, 1)
+}
+
+priv fn jr_peek_low_surrogate(data: [u8], at: u64) -> Option<u32> {
+    if data.len() < at + 6 {
+        return .None
+    }
+    if data[at] != '\\' || data[at + 1] != 'u' {
+        return .None
+    }
+    let value: u32 = 0
+    let k: u64 = 0
+    while k < 4 {
+        let c = data[at + 2 + k]
+        if !jr_is_hex(c) {
+            return .None
+        }
+        value = value * 16 + jr_hex(c)
+        k += 1
+    }
+    if value >= 0xdc00 && value <= 0xdfff {
+        return .Some(value)
+    }
+    return .None
+}
+
+priv fn jr_parse_string(data: [u8], start: u64) -> (str, u64) fails { fault.Failed } {
+    let i = start + 1
+    let out = ""
+    loop {
+        if i >= data.len() {
+            fail fault.Failed { text: "unexpected EOF" }
+        }
+        let c = data[i]
+        if c == '"' {
+            return (out, i + 1)
+        }
+        if c == '\\' {
+            i += 1
+            if i >= data.len() {
+                fail fault.Failed { text: "unexpected EOF" }
+            }
+            let e = data[i]
+            if e == '"' {
+                out.push("\"")
+                i += 1
+            } else if e == '\\' {
+                out.push("\\")
+                i += 1
+            } else if e == '/' {
+                out.push("/")
+                i += 1
+            } else if e == 'b' {
+                out.push_scalar(8)
+                i += 1
+            } else if e == 'f' {
+                out.push_scalar(12)
+                i += 1
+            } else if e == 'n' {
+                out.push_scalar(10)
+                i += 1
+            } else if e == 'r' {
+                out.push_scalar(13)
+                i += 1
+            } else if e == 't' {
+                out.push_scalar(9)
+                i += 1
+            } else if e == 'u' {
+                i += 1
+                let value: u32 = 0
+                let k: u64 = 0
+                while k < 4 {
+                    if i >= data.len() {
+                        fail fault.Failed { text: "unexpected EOF" }
+                    }
+                    let h = data[i]
+                    if !jr_is_hex(h) {
+                        fail fault.Failed {
+                            text: jr_invalid_text(data, i, " in \\u hexadecimal character escape")
+                        }
+                    }
+                    value = value * 16 + jr_hex(h)
+                    i += 1
+                    k += 1
+                }
+                if value >= 0xd800 && value <= 0xdfff {
+                    let low = match jr_peek_low_surrogate(data, i) {
+                        .Some(v) => v,
+                        .None => 0
+                    }
+                    if value <= 0xdbff && low != 0 {
+                        let cp = 0x10000 + ((value - 0xd800) << 10) + (low - 0xdc00)
+                        out.push_scalar(cp)
+                        i += 6
+                    } else {
+                        out.push_scalar(0xfffd)
+                    }
+                } else {
+                    out.push_scalar(value)
+                }
+            } else {
+                fail fault.Failed { text: jr_invalid_text(data, i, " in string escape code") }
+            }
+            continue
+        }
+        if c < 0x20 {
+            fail fault.Failed { text: jr_invalid_text(data, i, " in string literal") }
+        }
+        if c < 0x80 {
+            out.push_scalar(c.to_u32())
+            i += 1
+        } else {
+            let (cp, width) = jr_decode_utf8(data, i)
+            out.push_scalar(cp)
+            i += width
+        }
+    }
+}

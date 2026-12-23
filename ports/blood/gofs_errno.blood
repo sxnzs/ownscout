@@ -1,0 +1,91 @@
+// Go's syscall.Errno texts mapped through Blood's portable errno constants.
+namespace gofs
+
+/// Go's syscall.Errno text for a portable errno code, or `errno N` when unknown.
+pub fn errno_text(code: i32) -> str {
+    if code == std.os.EPERM { return "operation not permitted" }
+    if code == std.os.ENOENT { return "no such file or directory" }
+    if code == std.os.ESRCH { return "no such process" }
+    if code == std.os.EINTR { return "interrupted system call" }
+    if code == std.os.EIO { return "input/output error" }
+    if code == std.os.EBADF { return "bad file descriptor" }
+    if code == std.os.ECHILD { return "no child processes" }
+    if code == std.os.EAGAIN { return "resource temporarily unavailable" }
+    if code == std.os.ENOMEM { return "cannot allocate memory" }
+    if code == std.os.EACCES { return "permission denied" }
+    if code == std.os.EBUSY {
+        return if std.os.macos() { "resource busy" } else { "device or resource busy" }
+    }
+    if code == std.os.EEXIST { return "file exists" }
+    if code == std.os.EXDEV {
+        return if std.os.macos() { "cross-device link" } else { "invalid cross-device link" }
+    }
+    if code == std.os.ENOTDIR { return "not a directory" }
+    if code == std.os.EISDIR { return "is a directory" }
+    if code == std.os.EINVAL { return "invalid argument" }
+    if code == std.os.ENFILE { return "too many open files in system" }
+    if code == std.os.EMFILE { return "too many open files" }
+    if code == std.os.ENOSPC { return "no space left on device" }
+    if code == std.os.ESPIPE { return "illegal seek" }
+    if code == std.os.EPIPE { return "broken pipe" }
+    if code == std.os.ENOTSUP { return "operation not supported" }
+    if code == std.os.EADDRINUSE { return "address already in use" }
+    if code == std.os.ECONNABORTED { return "software caused connection abort" }
+    if code == std.os.ECONNRESET { return "connection reset by peer" }
+    if code == std.os.ENOBUFS { return "no buffer space available" }
+    if code == std.os.EPROTO { return "protocol error" }
+    if code == std.os.ETIMEDOUT {
+        return if std.os.macos() { "operation timed out" } else { "connection timed out" }
+    }
+    if code == std.os.ECONNREFUSED { return "connection refused" }
+    if code == std.os.EINPROGRESS { return "operation now in progress" }
+    if code == std.os.ELOOP { return "too many levels of symbolic links" }
+    if code == std.os.ENAMETOOLONG { return "file name too long" }
+    if code == std.os.ENOTEMPTY { return "directory not empty" }
+    if code == std.os.ENOSYS { return "function not implemented" }
+    if code == std.os.ENOTSOCK { return "socket operation on non-socket" }
+    if code == std.os.EMSGSIZE { return "message too long" }
+    if code == std.os.EPROTOTYPE { return "protocol wrong type for socket" }
+    if code == std.os.ENOPROTOOPT { return "protocol not available" }
+    if code == std.os.EPROTONOSUPPORT { return "protocol not supported" }
+    if code == std.os.EAFNOSUPPORT {
+        return if std.os.macos() {
+            "address family not supported by protocol family"
+        } else {
+            "address family not supported by protocol"
+        }
+    }
+    if code == std.os.EADDRNOTAVAIL {
+        return if std.os.macos() {
+            "can't assign requested address"
+        } else {
+            "cannot assign requested address"
+        }
+    }
+    if code == std.os.ENETUNREACH { return "network is unreachable" }
+    if code == std.os.EISCONN {
+        return if std.os.macos() {
+            "socket is already connected"
+        } else {
+            "transport endpoint is already connected"
+        }
+    }
+    if code == std.os.ENOTCONN {
+        return if std.os.macos() {
+            "socket is not connected"
+        } else {
+            "transport endpoint is not connected"
+        }
+    }
+    if code == std.os.EHOSTUNREACH { return "no route to host" }
+    if code == std.os.EALREADY { return "operation already in progress" }
+    if code == std.os.EFBIG { return "file too large" }
+    if code == std.os.EROFS { return "read-only file system" }
+    if code == std.os.ERANGE {
+        return if std.os.macos() { "result too large" } else { "numerical result out of range" }
+    }
+    if code == std.os.ENOTTY { return "inappropriate ioctl for device" }
+    let text: str = "errno "
+    text.push_i64(code.to_i64())
+    text
+}

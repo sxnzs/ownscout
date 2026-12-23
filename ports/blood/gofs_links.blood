@@ -1,0 +1,96 @@
+// Go's filepath.EvalSymlinks on Unix, walking one component at a time.
+namespace gofs
+
+/// Resolves every symbolic link in path and returns the cleaned result.
+pub fn eval_symlinks(path: str) -> str needs { std.os.Libc } fails { fault.Failed } {
+    let cur = path.clone()
+    let vol_len: u64 = if cur.starts_with("/") { 1 } else { 0 }
+    let vol = cur[0..vol_len].clone()
+    let dest = vol.clone()
+    let links: u64 = 0
+    loop (at: u64 = 0) {
+        let s = at
+        while s < cur.len() && cur.byte(s) == '/' {
+            s += 1
+        }
+        let e = s
+        while e < cur.len() && cur.byte(e) != '/' {
+            e += 1
+        }
+        if e == s {
+            break
+        }
+        let comp = cur[s..e].clone()
+        if comp == "." {
+            continue(e)
+        }
+        if comp == ".." {
+            let r = gofs_link_last_sep(dest, vol_len)
+            if r < 0 || dest[(r + 1).to_u64()..] == ".." {
+                if dest.len() > vol_len {
+                    dest.push("/")
+                }
+                dest.push("..")
+            } else {
+                dest = dest[0..r.to_u64()].clone()
+            }
+            continue(e)
+        }
+        if dest.len() > 0 && dest.byte(dest.len() - 1) != '/' {
+            dest.push("/")
+        }
+        dest.push(comp)
+        let info = try {
+            lstat(dest)?
+        } catch {
+            PathError { op, path: failed_path, code } => fail fault.Failed {
+                text: "${op} ${failed_path}: ${errno_text(code)}",
+            },
+        }
+        if !info.is_symlink() {
+            if !info.is_dir() && e < cur.len() {
+                fail fault.Failed { text: "not a directory" }
+            }
+            continue(e)
+        }
+        links += 1
+        if links > 255 {
+            fail fault.Failed { text: "EvalSymlinks: too many links" }
+        }
+        let link = try {
+            read_link(dest)?
+        } catch {
+            PathError { op, path: failed_path, code } => fail fault.Failed {
+                text: "${op} ${failed_path}: ${errno_text(code)}",
+            },
+        }
+        let suffix = cur[e..].clone()
+        cur = link.clone()
+        cur.push(suffix)
+        if link.starts_with("/") {
+            dest = "/"
+            vol = "/"
+            vol_len = 1
+            continue(1)
+        }
+        let r = gofs_link_last_sep(dest, vol_len)
+        if r < 0 {
+            dest = vol.clone()
+        } else {
+            dest = dest[0..r.to_u64()].clone()
+        }
+        continue(0)
+    }
+    clean(dest)
+}
+
+priv fn gofs_link_last_sep(dest: str, vol_len: u64) -> i64 {
+    let r: i64 = dest.len().to_i64() - 1
+    while r >= vol_len.to_i64() {
+        if dest.byte(r.to_u64()) == '/' {
+            return r
+        }
+        r -= 1
+    }
+    -1
+}

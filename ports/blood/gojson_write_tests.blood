@@ -1,0 +1,72 @@
+// Tests for JSON string encoding matching Go's encoding/json.
+namespace gojson
+
+test "push string quotes empty and plain text" {
+    let out = ""
+    gojson.push_string(mut out, "")
+    assert out == "\"\""
+    let out2 = ""
+    gojson.push_string(mut out2, "plain text")
+    assert out2 == "\"plain text\""
+}
+
+test "push string escapes quotes backslashes and HTML" {
+    let out = ""
+    gojson.push_string(mut out, "a\"b\\c<>&")
+    assert out == "\"a\\\"b\\\\c\\u003c\\u003e\\u0026\""
+}
+
+test "push string uses short escapes for named controls" {
+    let input = ""
+    input.push_scalar(8)
+    input.push_scalar(12)
+    input.push_scalar(10)
+    input.push_scalar(13)
+    input.push_scalar(9)
+    let out = ""
+    gojson.push_string(mut out, input)
+    assert out == "\"\\b\\f\\n\\r\\t\""
+}
+
+test "push string escapes other control bytes in lower case and keeps DEL" {
+    let input = ""
+    input.push_scalar(0)
+    input.push_scalar(1)
+    input.push_scalar(11)
+    input.push_scalar(31)
+    input.push_scalar(127)
+    let out = ""
+    gojson.push_string(mut out, input)
+    let expected = "\"\\u0000\\u0001\\u000b\\u001f"
+    expected.push_scalar(127)
+    expected.push("\"")
+    assert out == expected
+}
+
+test "push string escapes unicode line separators" {
+    let input = ""
+    input.push_scalar(0x2028)
+    input.push_scalar(0x2029)
+    let out = ""
+    gojson.push_string(mut out, input)
+    assert out == "\"\\u2028\\u2029\""
+}
+
+test "push string leaves other non-ascii text literal" {
+    let out = ""
+    gojson.push_string(mut out, "héllo ✓ 🎉")
+    assert out == "\"héllo ✓ 🎉\""
+}
+
+test "push strings renders arrays of strings" {
+    let empty = ""
+    gojson.push_strings(mut empty, [])
+    assert empty == "[]"
+    let items = Vec.new<str>()
+    items.push("a")
+    items.push("b\"c")
+    items.push("d<e")
+    let out = ""
+    gojson.push_strings(mut out, items)
+    assert out == "[\"a\",\"b\\\"c\",\"d\\u003ce\"]"
+}

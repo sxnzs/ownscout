@@ -1,0 +1,30 @@
+// The program entry: working directory, CLI dispatch and stdout write.
+namespace ownscout
+
+/// Runs the command line and exits with its documented code.
+pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.FsSys } {
+    // Decoding would replace invalid bytes, and could name a different file.
+    for arg in std.os.args_bytes() {
+        if !std.bytes.is_valid_utf8(arg.view_of()) {
+            return ownscout_print(cli.usage_text("arguments must be valid UTF-8", "ownscout --help"), 2)
+        }
+    }
+    let args = std.os.args()
+    let pwd = std.sys.Env.var("PWD") ?? ""
+    let cwd = try {
+        gofs.getwd(pwd)?
+    } catch {
+        fault.Failed { text } => return ownscout_print("error: ${text}\n", 2),
+    }
+    let reply = cli.dispatch(args, cwd)
+    ownscout_print(reply.text, reply.code)
+}
+
+priv fn ownscout_print(text: str, code: u8) -> u8 needs { std.os.Libc } {
+    try {
+        std.os.write_raw_all(1, text)?
+        code
+    } catch {
+        std.os.Errno { .. } => code,
+    }
+}

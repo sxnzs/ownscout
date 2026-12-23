@@ -1,0 +1,62 @@
+// Go's unicode.IsSpace and strings.TrimSpace as used by the packet contract.
+namespace gotext
+
+/// Trims Go's Unicode white space from both ends of `s`.
+pub fn trim_space(s: str) -> str {
+    let n = s.len()
+    let start = space_first_non_space(s, n)
+    if start == n {
+        return ""
+    }
+    let end = space_last_non_space_end(s, n, start)
+    let out: str = s[start..end]
+    out
+}
+
+/// Reports whether `s` is empty after Go's Unicode white-space trimming.
+pub fn is_blank(s: str) -> bool {
+    let n = s.len()
+    space_first_non_space(s, n) == n
+}
+
+priv fn space_is_go_space(c: std.text.Char) -> bool {
+    if c >= 9 && c <= 13 {
+        return true
+    }
+    if c == 32 || c == 133 || c == 160 || c == 5760 {
+        return true
+    }
+    if c >= 8192 && c <= 8202 {
+        return true
+    }
+    c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288
+}
+
+priv fn space_first_non_space(s: str, n: u64) -> u64 {
+    loop (i: u64 = 0) {
+        if i >= n {
+            break i
+        }
+        let decoded = std.text.decode_char(s, i)
+        if space_is_go_space(decoded.c) {
+            continue(i + decoded.len)
+        } else {
+            break i
+        }
+    }
+}
+
+priv fn space_last_non_space_end(s: str, n: u64, from: u64) -> u64 {
+    loop (i: u64 = from, end: u64 = from) {
+        if i >= n {
+            break end
+        }
+        let decoded = std.text.decode_char(s, i)
+        let next = i + decoded.len
+        if space_is_go_space(decoded.c) {
+            continue(next, end)
+        } else {
+            continue(next, next)
+        }
+    }
+}
