@@ -44,8 +44,14 @@ jobs:
           version: '0.16.0'
           use-cache: false
       - name: Build port binaries
+        env:
+          ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global-cache
+          ZIG_LOCAL_CACHE_DIR: ${{ runner.temp }}/zig-local-cache
         run: make ports
       - name: Verify every port against the corpora
+        env:
+          ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global-cache
+          ZIG_LOCAL_CACHE_DIR: ${{ runner.temp }}/zig-local-cache
         run: spec/parity/verify-all.sh
 
   # The corpora pin behaviours that have been seen; the fuzzer explores inputs no
@@ -68,4 +74,7 @@ jobs:
           version: '0.16.0'
           use-cache: false
       - name: Sweep fuzz seeds across every port
+        env:
+          ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global-cache
+          ZIG_LOCAL_CACHE_DIR: ${{ runner.temp }}/zig-local-cache
         run: make fuzz-sweep
